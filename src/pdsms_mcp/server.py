@@ -100,6 +100,7 @@ class RenderInput(StrictModel):
 class FindPlacementInput(StrictModel):
     project_id: str
     map_ref: MapRef
+    smart_drawing: bool = False
     tx_id: str | None = None
     intent: Literal["place_grass", "place_prop"] = "place_grass"
     footprint: tuple[int, int] = (3, 2)
@@ -486,6 +487,7 @@ class PdsmsServerApp:
                 rect=rect,
                 max_candidates=inp.max_candidates,
                 overrides=ov,
+                smart_drawing=inp.smart_drawing,
             ),
             [],
         )

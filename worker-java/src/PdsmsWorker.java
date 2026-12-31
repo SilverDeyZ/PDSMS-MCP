@@ -128,7 +128,9 @@ public final class PdsmsWorker {
                 case "verify": {
                     byte[] origB = Files.readAllBytes(Path.of(args[1]));
                     byte[] editB = Files.readAllBytes(Path.of(args[2]));
-                    int allowedIdx = Integer.parseInt(args[3]);
+                    java.util.Set<Integer> allowed = new java.util.HashSet<>();
+                    for (String token : args[3].split(",")) allowed.add(Integer.parseInt(token));
+                    int allowedIdx = Integer.parseInt(args[3].split(",")[0]);
                     TextureSet ts = (args.length >= 5 && !args[4].isEmpty())
                         ? new TextureSet(Files.readAllBytes(Path.of(args[4])))
                         : null;
@@ -146,11 +148,14 @@ public final class PdsmsWorker {
                             mO.getMeshes().get(i).getRawDisplayList(),
                             mE.getMeshes().get(i).getRawDisplayList()
                         );
-                        if (i != allowedIdx) {
+                        if (!allowed.contains(i)) {
                             if (eq) untouched++;
                             else changedOther++;
                         }
                     }
+                    // Any appended shape also needs explicit authorization.
+                    for (int i = origCount; i < editCount; i++) if (!allowed.contains(i)) changedOther++;
+                    if (editCount < origCount) changedOther += origCount - editCount;
                     int missingTextures = 0;
                     int missingPalettes = 0;
                     String editedMatName = null;

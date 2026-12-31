@@ -62,6 +62,7 @@ class PlaceGrassOp(StrictModel):
     encounter_policy: Literal["preserve_existing_nonzero_bank", "require_handoff"] = (
         "preserve_existing_nonzero_bank"
     )
+    smart_drawing: bool = False  # explicit opt-in preserves P0/P0.1 clients
     constraints: GrassConstraints = Field(default_factory=GrassConstraints)
 
 
@@ -70,6 +71,7 @@ class RemoveGrassOp(StrictModel):
     map_ref: MapRef
     region: RegionSpec
     restore_permission_word: int = Field(default=0x0400, ge=0, le=0xFFFF)
+    smart_drawing: bool = False
     scope: Literal["unshared_chunk_only", "all_references"] = "unshared_chunk_only"
 
 

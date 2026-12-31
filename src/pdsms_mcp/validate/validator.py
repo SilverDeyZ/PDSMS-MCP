@@ -51,7 +51,7 @@ class TransactionValidator:
         revision: int,
         staged_chunks: dict[int, bytes],
         affected_maps: list[MapRef],
-        edited_grass_shapes: dict[int, int] | None = None,
+        edited_grass_shapes: dict[int, int | list[int]] | None = None,
         handoffs: list[dict[str, Any]] | None = None,
         badge_profiles: list[list[str]] | None = None,
         extra_blockers: list[ValidationIssue] | None = None,
@@ -148,6 +148,9 @@ class TransactionValidator:
                     "after_materials": a_doc.n_materials,
                     "before_shapes": b_doc.n_shapes,
                     "after_shapes": a_doc.n_shapes,
+                    "map_tileset_sha256": hashlib.sha256(btx_bytes).hexdigest() if btx_bytes is not None else None,
+                    "required_textures": a_doc.texture_names,
+                    "required_palettes": a_doc.palette_names,
                     "missing_textures": missing_t,
                     "missing_palettes": missing_p,
                 }

@@ -308,6 +308,11 @@
             }
           ],
           "title": "Region"
+        },
+        "smart_drawing": {
+          "default": false,
+          "title": "Smart Drawing",
+          "type": "boolean"
         }
       },
       "required": [
@@ -512,6 +517,11 @@
           ],
           "title": "Scope",
           "type": "string"
+        },
+        "smart_drawing": {
+          "default": false,
+          "title": "Smart Drawing",
+          "type": "boolean"
         }
       },
       "required": [

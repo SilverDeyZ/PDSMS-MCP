@@ -62,3 +62,19 @@ apply_map_edits:
 - Les verrous dans `.pdsms-mcp/locks/*.lock` embarquent un bail JSON (`pid`, `host`, `boot_id`, `process_start_id`, `lock_token`) publié atomiquement (`os.link`).
 - Un processus tué brutalement (`SIGKILL` / crash / reboot / PID réutilisé) est récupéré automatiquement au prochain `acquire_lock`, sans jamais casser un verrou détenu par un processus vivant.
 - Deux workers simultanés ciblant le même `land_id` sont sérialisés via `workspace_commit` : exactement un réussit, l'autre reçoit `TX_CONFLICT` de manière déterministe. Les snapshots immuables `revisions/r<N>_<tag>/` empêchent toute lecture d'état intermédiaire lors d'un crash.
+
+## 6. Smart Drawing (P0.2)
+
+Utiliser le paramètre optionnel smart_drawing=true dans pdsms_find_placement et dans les opérations place_grass/remove_grass. Sans ce flag, le comportement P0.1 historique reste disponible. Les opérations smart et legacy ne peuvent pas être mélangées sur un même chunk dans une transaction.
+
+Exemple d'opération PDSMS-MCP sur Cherrygrove :
+
+```json
+{"op":"place_grass","map_ref":{"header_id":67,"matrix_id":0},"region":{"kind":"rect","x_min":546,"z_min":404,"x_max":548,"z_max":405},"smart_drawing":true,"encounter_policy":"require_handoff"}
+```
+
+Les 6 tiles d'herbe restent les seules cases à permission 0x0002 : les contours décoratifs débordent d'une demi-case et conservent les permissions du terrain. En recherche smart, le score préfère les bordures sur pelouse et refuse un halo obstrué. La première parcelle P0.1 à z405..406 est volontairement rejetée : une rangée d'arbres borde z407. La déplacer d'une case vers le nord.
+
+Retirer un seul coin avec remove_grass + smart_drawing=true déclenche automatiquement les coins internes egrass_ri. Réajouter recalcule les bords. Un pinceau sur des cases déjà dans l'état demandé n'ajoute aucune géométrie. Undo rejoue les opérations et restaure les octets précédents. Le SHA du membre BTX0 et ses noms de textures/palettes apparaissent dans dependencies.json (map_texture_members) ; vérifier cette dépendance avant chaque build source-first.
+
+QA live : utiliser les coordonnées P0.2 x546..548,z404..405 (au lieu de z405..406 dans §4 historique). Vérifier les quatre atlas natifs, l'absence de clipping contre les arbres/fleurs/chemin, le bruissement des 6 cases seulement, les rencontres seulement après configuration bank 2, et la réentrée/sauvegarde. Pas de build automatique. Les limites de la P0.2 sont explicites : un halo à la frontière d'un chunk, un relief ambigu, des ressources partagées ou un atlas absent sont rejetés. Un éditeur multi-chunk avec contours sur pentes sera une extension ultérieure.

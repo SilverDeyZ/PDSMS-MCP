@@ -127,6 +127,11 @@
       ],
       "default": null
     },
+    "smart_drawing": {
+      "default": false,
+      "title": "Smart Drawing",
+      "type": "boolean"
+    },
     "tx_id": {
       "anyOf": [
         {

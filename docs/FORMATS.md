@@ -75,3 +75,8 @@ Height evaluation for a plate covering `(tx, tz)`:
    - Rebuilds the four NNS G3D `ResDict` tables (`mat`, `tex_to_mat`, `pal_to_mat`, `shp`) with genuine pre-order **Patricia tries** (self-verified via `patricia_lookup_nns_dict` matching DS runtime `NNS_G3dGetResDataByName`), inserts `MAT(new_mat_idx) SHP(new_shp_idx)` into `SBC` before `SCALEUP (0x2B)` / `RET (0x01)`, and appends the new shape header + GX display list.
    - Preserves **100% of existing nodes, existing `ResMatData` blobs, existing shape GX display lists, `BDHC`, `BLD`, and `extra` sections byte-for-byte**.
 
+
+## Smart Drawing : contour natif egrass (P0.2)
+
+- Noyau d'herbe : 1 tile = 16×16 unités. Contour : 1 demi-tile = 8×8 unités à Y=sol+2 ; convention Z=0 ou +2 héritée du mesh existant (nouveau chunk +2). Grille de voisinage en demi-tiles ; une cardinalité simple choisit egrass_u (N/S) ou egrass_v (E/W), deux cardinalités perpendiculaires choisissent egrass_ri, une diagonale isolée choisit egrass_ro. Atlas 16×16 avec quadrants 8×8, UV d'après les six chunks donor vérifiés.
+- Tous les ResMatData egrass natifs mesurés font 44 octets. Repeat bits (word +20) : 3 core, 1 U, 2 V, 0 pour les deux coins ; texture_name=material_name, palette_name=material_name+"_pl". Injection via Patricia/SBC existante. Les autres shapes sont identiques à l'octet ; les quads grass hors halo conservent leurs attributs. Oracle Java accepte une liste explicite d'indices de shapes autorisés et refuse tout autre changement/append.

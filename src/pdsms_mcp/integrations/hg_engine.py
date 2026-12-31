@@ -108,6 +108,10 @@ def export_patch_bundle(
 
     dependencies = {
         "affected_maps": state.get("affected_maps", []),
+        "map_texture_members": {
+            lid: {k: rec.get(k) for k in ("map_tileset","map_tileset_sha256","required_textures","required_palettes")}
+            for lid, rec in last_val.get("checks", {}).get("material_textures_verified", {}).items()
+        },
         "shared_references": {
             str(lid): [
                 {"matrix_id": mid, "mx": mx, "mz": mz, "header_id": hid}

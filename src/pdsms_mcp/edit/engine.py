@@ -31,6 +31,7 @@ from pdsms_mcp.hgss.nsbmd import (
     append_grass_quads_to_nsbmd,
     remove_grass_quads_from_nsbmd,
 )
+from pdsms_mcp.hgss.smart_grass import edit_smart_grass
 from pdsms_mcp.hgss.permissions import decode_permission_word, semantic_to_permission_word
 from pdsms_mcp.integrations.dspre_handoff import build_encounter_handoff
 from pdsms_mcp.integrations.java_worker import Java3dWorker
@@ -187,13 +188,20 @@ class EditEngine:
     def _replay_operations(
         self,
         ops: list[EditOperation],
-    ) -> tuple[dict[int, bytes], dict[int, int], list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+    ) -> tuple[dict[int, bytes], dict[int, int | list[int]], list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
         """Deterministically execute all operations from clean base ROM (atomic: fails all on any error)."""
         staged_chunks: dict[int, bytes] = {}
-        edited_grass_shapes: dict[int, int] = {}
+        edited_grass_shapes: dict[int, int | list[int]] = {}
         diagnostics: list[dict[str, Any]] = []
         affected_maps: dict[tuple[int, int], MapRef] = {}
         handoffs: list[dict[str, Any]] = []
+        grass_modes: dict[int,bool] = {}
+
+        def track_grass_mode(lid: int, smart: bool) -> None:
+            if lid in grass_modes and grass_modes[lid] != smart:
+                raise PdsmsError(ErrorCode.INVALID_OPERATION,
+                    "Cannot mix core-only and Smart Drawing edits on one chunk in the same transaction")
+            grass_modes[lid] = smart
 
         def get_working_chunk(lid: int) -> LandChunk:
             if lid in staged_chunks:
@@ -210,10 +218,38 @@ class EditEngine:
                     details={"land_id": lid, "reference_count": len(refs)},
                 )
 
+        def record_shapes(lid: int, indices: list[int]) -> None:
+            old = edited_grass_shapes.get(lid, [])
+            merged = sorted(set(([old] if isinstance(old, int) else old) + indices))
+            if merged:
+                edited_grass_shapes[lid] = merged[0] if len(merged) == 1 else merged
+
+        def check_smart_support(chunk, mat, ev, mx: int, mz: int, border_tiles, ground_y: float) -> None:
+            if len(self.world.land_references.get(chunk.land_id, [])) > 1:
+                raise PdsmsError(ErrorCode.SHARED_RESOURCE, "Smart Drawing requires an unshared chunk")
+            grid = chunk.parse_permissions()
+            bdhc = chunk.parse_bdhc()
+            props = {b.local_tile_approx for b in chunk.parse_buildings()}
+            reserved = {(w.x,w.z) for w in ev.warp_events}
+            reserved |= {pt for obj in ev.object_events for pt in obj.movement_tiles()}
+            reserved |= {(bg.x,bg.z) for bg in ev.bg_events}
+            reserved |= {(ce.x+dx,ce.z+dz) for ce in ev.coord_events for dx in range(ce.w) for dz in range(ce.h)}
+            for lx,lz in border_tiles:
+                wx,wz = mx*32+lx,mz*32+lz
+                if (wx,wz) in reserved or (lx,lz) in props or grid.get(lx,lz) not in (0x0400,0x0000,0x0002):
+                    raise PdsmsError(ErrorCode.FOOTPRINT_OCCUPIED,
+                        f"Smart Drawing border overlaps blocked/occupied tile ({wx},{wz})")
+                cands = bdhc.query_candidates(lx,lz,matrix_altitude_tiles=mat.get_altitude(mx,mz))
+                if len(cands)!=1 or cands[0].slope_deg>0.1 or abs(cands[0].height_model-ground_y)>0.01:
+                    raise PdsmsError(ErrorCode.SURFACE_AMBIGUOUS,
+                        f"Smart Drawing border crosses an ambiguous or non-flat surface ({wx},{wz})")
+
         for idx, op in enumerate(ops):
             mref = op.map_ref
             hdr = self.world.get_header(mref.header_id)
             mat = self.world.get_matrix(hdr.matrix_id)
+            if getattr(op,"smart_drawing",False) and mref.matrix_id is not None and mref.matrix_id!=hdr.matrix_id:
+                raise PdsmsError(ErrorCode.INVALID_OPERATION, "Smart Drawing map/matrix reference mismatch")
             affected_maps[(hdr.header_id, hdr.matrix_id)] = MapRef(
                 header_id=hdr.header_id, matrix_id=hdr.matrix_id, name=hdr.name
             )
@@ -244,9 +280,14 @@ class EditEngine:
                 by_chunk: dict[int, list[tuple[int, int, int, int, int, int]]] = {}
                 warp_set = {(w.x, w.z) for w in ev.warp_events}
                 npc_tiles = {pt for o in ev.object_events for pt in o.movement_tiles()}
+                if op.smart_drawing:
+                    npc_tiles |= {(bg.x,bg.z) for bg in ev.bg_events}
+                    npc_tiles |= {(ce.x+dx,ce.z+dz) for ce in ev.coord_events for dx in range(ce.w) for dz in range(ce.h)}
                 for wx, wz in cells:
                     mx, mz, lx, lz = world_to_local(wx, wz)
                     lid = mat.get_land_id(mx, mz)
+                    if op.smart_drawing and (mx,mz,lid) not in mat.cells_for_header(hdr.header_id):
+                        raise PdsmsError(ErrorCode.OUT_OF_BOUNDS, "Smart Drawing tile outside requested map header")
                     if lid == 0xFFFF:
                         raise PdsmsError(
                             ErrorCode.OUT_OF_BOUNDS,
@@ -266,6 +307,7 @@ class EditEngine:
 
                 chunk_reports: list[dict[str, Any]] = []
                 for lid, c_cells in sorted(by_chunk.items()):
+                    track_grass_mode(lid,op.smart_drawing)
                     check_shared(lid, op.constraints.scope)
                     chunk = get_working_chunk(lid)
                     if chunk.read_only:
@@ -312,7 +354,23 @@ class EditEngine:
                     #      and inject donor `egrass` material + shape + Patricia ResDicts + SBC!
                     doc_before = NsbmdDocument.from_bytes(chunk.nsbmd_raw)
                     donor_source = "existing_chunk_shape"
-                    if doc_before.find_grass_shape() is not None:
+                    if op.smart_drawing:
+                        if any(grid.get(lx,lz) not in (0x0400,0x0002) for lx,lz in local_list):
+                            raise PdsmsError(ErrorCode.FOOTPRINT_OCCUPIED, "Smart Drawing paints only walkable lawn or existing grass")
+                        existing={(lx,lz) for lx,lz in local_list if grid.get(lx,lz)==0x0002}
+                        new_bmd, mesh_info = edit_smart_grass(chunk.nsbmd_raw, local_cells=local_list, ground_height_model=ground_y, existing_cells=existing)
+                        _,_,mx,mz,_,_ = c_cells[0]
+                        check_smart_support(chunk,mat,ev,mx,mz,mesh_info["contour_tiles"],ground_y)
+                        area = self.world.areas.get(hdr.area_data_bank)
+                        if area is None:
+                            raise PdsmsError(ErrorCode.TEXTURE_MISSING, "Map has no AreaData")
+                        tex = self.world.get_map_textures(area.map_tileset)
+                        edited = NsbmdDocument.from_bytes(new_bmd)
+                        for material in edited.materials:
+                            if material.name.startswith("egrass") and (material.texture_name not in tex.texture_set or material.palette_name not in tex.palette_set):
+                                raise PdsmsError(ErrorCode.TEXTURE_MISSING, f"Smart Drawing requires compatible native texture and palette for {material.name}")
+                        donor_source = "verified_native_hgss_contour_atlases"
+                    elif doc_before.find_grass_shape() is not None:
                         new_bmd, mesh_info = append_grass_quads_to_nsbmd(
                             chunk.nsbmd_raw,
                             local_cells=local_list,
@@ -330,7 +388,7 @@ class EditEngine:
                             donor_mat_data=donor_mat_data,
                         )
                     chunk.set_nsbmd(new_bmd)
-                    edited_grass_shapes[lid] = int(mesh_info["shape_index"])
+                    record_shapes(lid, mesh_info.get("shape_indices", [int(mesh_info["shape_index"])]))
 
                     # 2. Couple permission write (verified native 0x0002 tall grass)
                     tile_changes = []
@@ -376,23 +434,43 @@ class EditEngine:
                 for wx, wz in cells:
                     mx, mz, lx, lz = world_to_local(wx, wz)
                     lid = mat.get_land_id(mx, mz)
+                    if op.smart_drawing and (mx,mz,lid) not in mat.cells_for_header(hdr.header_id):
+                        raise PdsmsError(ErrorCode.OUT_OF_BOUNDS, "Smart Drawing tile outside requested map header")
                     if lid == 0xFFFF:
                         raise PdsmsError(ErrorCode.OUT_OF_BOUNDS, f"Tile ({wx},{wz}) out of bounds")
                     by_chunk_rm.setdefault(lid, []).append((wx, wz, lx, lz))
 
                 rm_reports = []
                 for lid, c_cells in sorted(by_chunk_rm.items()):
+                    track_grass_mode(lid,op.smart_drawing)
                     check_shared(lid, op.scope)
                     chunk = get_working_chunk(lid)
                     local_list = [(lx, lz) for _, _, lx, lz in c_cells]
-                    new_bmd, rm_info = remove_grass_quads_from_nsbmd(
-                        chunk.nsbmd_raw, local_cells=local_list
-                    )
-                    chunk.set_nsbmd(new_bmd)
-                    gshp = NsbmdDocument.from_bytes(new_bmd).find_grass_shape()
-                    if gshp:
-                        edited_grass_shapes[lid] = gshp.index
                     grid = chunk.parse_permissions()
+                    if op.smart_drawing:
+                        if any(grid.get(lx,lz) not in (0x0002,0x0400) for lx,lz in local_list) or op.restore_permission_word!=0x0400:
+                            raise PdsmsError(ErrorCode.INVALID_OPERATION, "Smart Drawing removes grass or safely ignores lawn and restores walkable lawn (0x0400)")
+                        mx,mz,_,_=world_to_local(c_cells[0][0],c_cells[0][1])
+                        bdhc=chunk.parse_bdhc()
+                        cands=[bdhc.query_candidates(lx,lz,matrix_altitude_tiles=mat.get_altitude(mx,mz)) for lx,lz in local_list]
+                        if any(len(c)!=1 or c[0].slope_deg>0.1 for c in cands):
+                            raise PdsmsError(ErrorCode.SURFACE_AMBIGUOUS,"Smart Drawing removal requires unambiguous flat surfaces")
+                        heights={round(c[0].height_model,2) for c in cands}
+                        if len(heights)!=1:
+                            raise PdsmsError(ErrorCode.SURFACE_AMBIGUOUS,"Smart Drawing removal spans different elevations")
+                        ground_y=next(iter(heights))
+                        existing={(lx,lz) for lx,lz in local_list if grid.get(lx,lz)==0x0002}
+                        new_bmd,rm_info=edit_smart_grass(chunk.nsbmd_raw,local_cells=local_list,ground_height_model=ground_y,remove=True,existing_cells=existing)
+                        check_smart_support(chunk,mat,ev,mx,mz,rm_info["contour_tiles"],ground_y)
+                        record_shapes(lid,rm_info["shape_indices"])
+                    else:
+                        new_bmd, rm_info = remove_grass_quads_from_nsbmd(
+                            chunk.nsbmd_raw, local_cells=local_list
+                        )
+                        gshp = NsbmdDocument.from_bytes(new_bmd).find_grass_shape()
+                        if gshp:
+                            record_shapes(lid,[gshp.index])
+                    chunk.set_nsbmd(new_bmd)
                     for _, _, lx, lz in c_cells:
                         grid.set(lx, lz, op.restore_permission_word)
                     chunk.set_permissions(grid)
@@ -617,12 +695,36 @@ class EditEngine:
                         }
                     )
 
+        # Don't retain a stale encounter handoff after every newly drawn
+        # tile has been erased, and deduplicate repeated brush strokes.
+        active_handoffs=[]
+        seen_encounter_headers=set()
+        for h in handoffs:
+            if h.get("handoff_type")!="encounter_table_update":
+                active_handoffs.append(h)
+                continue
+            hid=h["target_header_id"]
+            if hid in seen_encounter_headers:continue
+            header=self.world.get_header(hid)
+            matrix=self.world.get_matrix(header.matrix_id)
+            has_new_grass=False
+            for _,_,lid in matrix.cells_for_header(hid):
+                if lid not in staged_chunks:continue
+                old_grid=self.world.get_chunk(lid).parse_permissions()
+                new_grid=LandChunk.from_bytes(lid,staged_chunks[lid]).parse_permissions()
+                if any(new_grid.get(x,z)==0x0002 and old_grid.get(x,z)!=0x0002 for x in range(32) for z in range(32)):
+                    has_new_grass=True
+                    break
+            if has_new_grass:
+                active_handoffs.append(h)
+                seen_encounter_headers.add(hid)
+
         return (
             staged_chunks,
             edited_grass_shapes,
             diagnostics,
             [m.model_dump() for m in affected_maps.values()],
-            handoffs,
+            active_handoffs,
         )
 
     def _publish_revision_atomic(
@@ -631,7 +733,7 @@ class EditEngine:
         state: dict[str, Any],
         new_revision: int,
         staged_chunks: dict[int, bytes],
-        edited_grass_shapes: dict[int, int],
+        edited_grass_shapes: dict[int, int | list[int]],
         affected_maps: list[dict[str, Any]],
         handoffs: list[dict[str, Any]],
         *,
@@ -960,7 +1062,7 @@ class EditEngine:
                 )
             staged = self._load_staged_chunks(tx_id, state)
             maps = [MapRef(**m) for m in state.get("affected_maps", [])]
-            grass_shapes = {int(k): int(v) for k, v in state.get("edited_grass_shapes", {}).items()}
+            grass_shapes = {int(k): [int(i) for i in v] if isinstance(v,list) else int(v) for k, v in state.get("edited_grass_shapes", {}).items()}
             report = self.validator.validate(
                 tx_id=tx_id,
                 revision=state["revision"],

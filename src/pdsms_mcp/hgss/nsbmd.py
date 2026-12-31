@@ -532,6 +532,8 @@ def inject_egrass_material_and_shape(
     palette_name: str = "egrass_pl",
     y_offset: float = 2.0,
     z_offset: float = 2.0,
+    display_list: bytes | None = None,
+    display_quad_count: int | None = None,
 ) -> tuple[bytes, dict[str, object]]:
     """Surgically inject a new `egrass` material, shape, Patricia ResDicts, and SBC draw pair.
 
@@ -539,11 +541,14 @@ def inject_egrass_material_and_shape(
     New Bark Town Chunk 0, Route 46 Chunk 113) while its AreaData BTX0 provides `egrass` + `egrass_pl`.
     Preserves 100% of existing nodes, existing ResMatData blobs, and existing shape display lists.
     """
-    if not local_cells:
+    if not local_cells and display_list is None:
         return bmd_bytes, {"injected": False, "added_quads": 0, "added_verts": 0, "delta_bytes": 0}
+    if display_list is not None:
+        if not display_quad_count or len(display_list) % 4:
+            raise PdsmsError(ErrorCode.INVALID_OPERATION, "Invalid authored quad display list")
 
     doc = NsbmdDocument.from_bytes(bmd_bytes)
-    if doc.find_grass_shape() is not None:
+    if display_list is None and doc.find_grass_shape() is not None:
         return append_grass_quads_to_nsbmd(
             bmd_bytes,
             local_cells=local_cells,
@@ -728,7 +733,10 @@ def inject_egrass_material_and_shape(
         z_offset=z_offset,
         close_prior=False,
     )
-    n_quads = len(rects)
+    if display_list is not None:
+        new_dl = display_list
+    n_quads = display_quad_count if display_list is not None else len(rects)
+    assert n_quads is not None
     n_verts = n_quads * 4
 
     old_shp_names = [s.name for s in doc.shapes]

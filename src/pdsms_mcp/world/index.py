@@ -599,6 +599,7 @@ class WorldIndex:
         rect: tuple[int, int, int, int] | None = None,
         max_candidates: int = 5,
         overrides: dict[int, bytes] | None = None,
+        smart_drawing: bool = False,
     ) -> dict[str, Any]:
         """Rank valid flat, unoccupied, reachable, non-blocking placements for grass or prop intents."""
         from collections import deque
@@ -613,10 +614,13 @@ class WorldIndex:
 
         # Check whether area map_tileset supports egrass injection
         area_has_egrass_tex = False
+        area_has_contours = False
         if area is not None:
             try:
                 mtex = self.get_map_textures(area.map_tileset)
                 area_has_egrass_tex = ("egrass" in mtex.texture_set) and ("egrass_pl" in mtex.palette_set)
+                from pdsms_mcp.hgss.smart_grass import FAMILY
+                area_has_contours = all(n in mtex.texture_set and n+"_pl" in mtex.palette_set for n in FAMILY)
             except PdsmsError:
                 area_has_egrass_tex = False
 
@@ -707,6 +711,9 @@ class WorldIndex:
                 continue
             grass_mode = "n/a"
             if intent == "place_grass":
+                if smart_drawing and not area_has_contours:
+                    reject("missing_smart_grass_texture_palette")
+                    continue
                 bmd_doc = NsbmdDocument.from_bytes(chunk.nsbmd_raw)
                 if bmd_doc.find_grass_shape() is not None:
                     grass_mode = "append_existing_egrass"
@@ -751,6 +758,9 @@ class WorldIndex:
                             if dec.solid or dec.surfable or dec.behavior_byte not in (0x00,):
                                 ok, reason = False, f"non_walkable_ground:{dec.behavior_name}"
                                 break
+                            if smart_drawing and intent == "place_grass" and word != 0x0400:
+                                ok, reason = False, "smart_core_requires_lawn"
+                                break
                             if word == 0x0400:
                                 meadow_bonus += 2
                             sc = bdhc.query_candidates(lx, lz, matrix_altitude_tiles=alt)
@@ -771,6 +781,8 @@ class WorldIndex:
                         continue
 
                     border_walkable = 0
+                    border_meadow = 0
+                    safe_halo = True
                     for dz in range(-1, fh + 1):
                         for dx in range(-1, fw + 1):
                             if 0 <= dx < fw and 0 <= dz < fh:
@@ -780,8 +792,22 @@ class WorldIndex:
                                 bdec = decode_permission_word(grid.get(bx, bz))
                                 if not bdec.solid and not bdec.surfable:
                                     border_walkable += 1
+                                border_meadow += int(grid.get(bx,bz)==0x0400)
+                                if smart_drawing and intent=="place_grass":
+                                    sc=bdhc.query_candidates(bx,bz,matrix_altitude_tiles=alt)
+                                    if (grid.get(bx,bz) not in (0x0400,0x0000,0x0002)
+                                        or (mx*32+bx,mz*32+bz) in blocked_event_tiles
+                                        or (bx,bz) in prop_tiles
+                                        or len(sc)!=1 or sc[0].slope_deg>0.1
+                                        or abs(sc[0].height_model-next(iter(heights)))>0.01):
+                                        safe_halo=False
+                            elif smart_drawing and intent=="place_grass":
+                                safe_halo=False
+                    if not safe_halo:
+                        reject("smart_contour_halo_blocked")
+                        continue
 
-                    score = border_walkable + meadow_bonus
+                    score = border_walkable + meadow_bonus + (2*border_meadow if smart_drawing else 0)
                     candidates.append(
                         {
                             "score": score,
@@ -802,6 +828,7 @@ class WorldIndex:
                             "height_model": next(iter(heights)),
                             "walkable_border_tiles": border_walkable,
                             "grass_backend_mode": grass_mode,
+                            **({"smart_drawing": True, "lawn_border_tiles": border_meadow} if smart_drawing and intent=="place_grass" else {}),
                         }
                     )
 

@@ -142,7 +142,7 @@ class Java3dWorker:
         self,
         orig_bmd: bytes,
         edited_bmd: bytes,
-        allowed_shape_index: int,
+        allowed_shape_index: int | list[int],
         *,
         btx_bytes: bytes | None = None,
     ) -> dict[str, Any]:
@@ -152,7 +152,7 @@ class Java3dWorker:
             edit_p = td_p / "edit.nsbmd"
             orig_p.write_bytes(orig_bmd)
             edit_p.write_bytes(edited_bmd)
-            args = ["verify", str(orig_p), str(edit_p), str(allowed_shape_index)]
+            args = ["verify", str(orig_p), str(edit_p), ",".join(map(str,allowed_shape_index)) if isinstance(allowed_shape_index,list) else str(allowed_shape_index)]
             if btx_bytes is not None:
                 btx_p = td_p / "tileset.nsbtx"
                 btx_p.write_bytes(btx_bytes)

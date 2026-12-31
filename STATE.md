@@ -1,8 +1,8 @@
 # PDSMS-MCP — STATE.md
 
 **Dernière mise à jour :** 2026-12-31  
-**Version :** `0.1.0` (jalon **P0.1**)  
-**Dépôt :** `SilverDeyZ/PDSMS-MCP` · **Branche active :** `feat/p0.1-egrass-injection-and-lock-recovery` (depuis `feat/p0-native-edit-mvp` `c28f3e1`)
+**Version :** `0.2.0` (jalon **P0.2 Smart Drawing**)
+**Dépôt :** `SilverDeyZ/PDSMS-MCP` · **Branche active :** `feat/p02-smart-grass` (depuis P0.1 `6373b4d`)
 
 ## 1. Versions & Références épinglées
 
@@ -42,10 +42,20 @@
 1. **Cherrygrove City — Jouabilité rencontres sauvages : `BLOCKED_ON_HANDOFF` (`playable_ready=false`)** — La géométrie 3D + permission `0x0002` est validée, mais `Encounters bank 2` a `walk_rate=0`. Dot / `hg-engine` doit d'abord configurer une table walking/grass non nulle pour Cherrygrove (voir `docs/INTEGRATION-DOT.md`).
 2. **QA émulateur live (Route 29, Cherrygrove City, Route 46 Chunk 113) : `PENDING_LOCAL_EMULATOR`** — À exécuter sur Dragon (Windows/WSL) sur une ROM candidate isolée, sans écraser `rom.nds` ni `test.nds`.
 3. **Chunks dont le `map_tileset` (`BTX0`) ne contient pas `egrass` / `egrass_pl`** : volontairement bloqués avec `TEXTURE_MISSING` (aucune modification silencieuse de packs de textures partagés).
-4. **Bordures décoratives 3D (`egrass_v`/`egrass_u`/`egrass_ro`) & Phase 5 (authoring `.pdsmap`/`.pdsts`)** : planifiées après validation visuelle en émulateur de P0.1.
+4. **Bordures décoratives 3D** : implémentées en P0.2 (voir §6). Phase 5 authoring PDSMS et QA émulateur restent à faire.
 
 ## 5. Prochaine action recommandée (Dragon / Dot)
 
 1. Sur Dragon (`pkHG-Re R7`), reproduire le workflow Cherrygrove (`x=546..548, z=405..406`, `encounter_policy="require_handoff"`) et appliquer le bundle sur une copie isolée `$(FILESYS)/a/0/6/5`.
 2. Résoudre le handoff encounters Cherrygrove (`bank 2`, `walk_rate > 0` + slots d'espèces) dans les sources `hg-engine` / `DSPRE-MCP` sur branche isolée.
 3. Compiler une ROM candidate isolée et valider la checklist live dans [docs/INTEGRATION-DOT.md](docs/INTEGRATION-DOT.md) (rendu 3D DS réel, Patricia lookup hardware, rustle, rencontre sauvage, follower, re-entry, sauvegarde native).
+
+## 6. P0.2 — Smart Drawing natif (Dot / Dragon, 31 décembre 2026)
+
+- Règles mesurées sur six chunks HeartGold US (1,2,3,8,10,18) : **771/771 types** de demi-tiles (8 unités) concordent ; **768/771 orientations UV canoniques** concordent, les 3 restantes sont des strips natifs retournés. Les UV/positions/normales des quads non touchés sont préservés sémantiquement, même lorsqu'une ancienne strip doit être scindée.
+- Quatre textures / matériaux natifs vérifiés : egrass_u horizontal (wrap U seulement), egrass_v vertical (wrap V seulement), egrass_ro coins convexes et egrass_ri coins concaves (clamp). Recalcul de voisinage sur demi-tiles, fusion des strips ; aucune permission de rencontre ajoutée aux contours.
+- Activation explicite smart_drawing=true pour find_placement, place_grass et remove_grass ; P0.1 reste rétro-compatible. Ajout partiellement superposé et retrait sur pelouse sont idempotents ; undo reconstruit exactement depuis la base. Mélange legacy/smart dans le même chunk refusé.
+- **Cherrygrove R7** : header 67 / matrix 0 / land 5 / Area 2, parcelle déplacée de z405..406 à **z404..405**, x546..548, car le précédent contour aurait chevauché une rangée de collisions d'arbres à z407. 6 cases, 1 quad egrass + 4 strips + 4 coins externes (9 quads, 36 sommets). Nds4j : 1876→1912 sommets, 20 meshes originaux intacts, textures/palettes résolues. Retrait d'un coin crée 1 coin interne ; réajout supprime son rendu et rétablit exactement la même couverture. Sur Route 29 chunk 2, raccord avec l'herbe native et recalcul d'un coin initialement manquant ; autres contours hors halo préservés.
+- Le bundle enregistre le SHA256 du membre map_tileset et les textures/palettes requises. Archive a/0/6/5 : seul member 5 modifié, autres 675 intacts, fichier d'origine et BDHC/BLD/extra préservés. Handoff Cherrygrove bank 2 toujours requis (walk_rate=0). Handoff supprimé lorsque toutes les nouvelles cases d'herbe sont effacées.
+- Support : terrain plat, une seule surface, chunk non partagé, halo intérieur, atlas complet présent, aucun obstacle/NPC/warp dans les contours. Les contours aux frontières de chunk et relief non vérifié refusent proprement. Pas de peinture approximative de terrain.
+- **QA R7** : 44 tests (29 historiques + 15 Smart Drawing) exécutés avec Python 3.12 / Nds4j indépendant via Java existant sur Dragon. Le rendu est un aperçu logiciel, pas une capture DS. La preuve live (rencontre, rustle/follower, réentrée/sauvegarde) est encore PENDING_LOCAL_EMULATOR. Aucun build ni changement pkHG-Re.
