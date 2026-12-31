@@ -129,6 +129,9 @@ public final class PdsmsWorker {
                     byte[] origB = Files.readAllBytes(Path.of(args[1]));
                     byte[] editB = Files.readAllBytes(Path.of(args[2]));
                     int allowedIdx = Integer.parseInt(args[3]);
+                    TextureSet ts = (args.length >= 5 && !args[4].isEmpty())
+                        ? new TextureSet(Files.readAllBytes(Path.of(args[4])))
+                        : null;
                     ModelSet msO = new ModelSet(origB);
                     ModelSet msE = new ModelSet(editB);
                     Model mO = msO.getModels().get(0);
@@ -136,7 +139,9 @@ public final class PdsmsWorker {
                     boolean vtxMatch = mE.getVertexCount() == mE.getExpectedVertexCount();
                     int untouched = 0;
                     int changedOther = 0;
-                    for (int i = 0; i < Math.min(mO.getMeshes().size(), mE.getMeshes().size()); i++) {
+                    int origCount = mO.getMeshes().size();
+                    int editCount = mE.getMeshes().size();
+                    for (int i = 0; i < Math.min(origCount, editCount); i++) {
                         boolean eq = Arrays.equals(
                             mO.getMeshes().get(i).getRawDisplayList(),
                             mE.getMeshes().get(i).getRawDisplayList()
@@ -146,14 +151,49 @@ public final class PdsmsWorker {
                             else changedOther++;
                         }
                     }
+                    int missingTextures = 0;
+                    int missingPalettes = 0;
+                    String editedMatName = null;
+                    String editedTexName = null;
+                    String editedPalName = null;
+                    if (allowedIdx >= 0 && allowedIdx < editCount) {
+                        Model.Material em = mE.getMeshes().get(allowedIdx).getMaterial();
+                        if (em != null) {
+                            editedMatName = em.getName();
+                            editedTexName = em.getTextureName();
+                            editedPalName = em.getPaletteName();
+                        }
+                    }
+                    if (ts != null) {
+                        for (Model.Mesh mesh : mE.getMeshes()) {
+                            Model.Material mat = mesh.getMaterial();
+                            if (mat == null) continue;
+                            if (mat.getTextureName() != null && ts.getTexture(mat.getTextureName()) == null) {
+                                missingTextures++;
+                            }
+                            if (mat.getPaletteName() != null && ts.getPalette(mat.getPaletteName()) == null) {
+                                missingPalettes++;
+                            }
+                        }
+                    }
+                    boolean allOk = vtxMatch && changedOther == 0 && missingTextures == 0 && missingPalettes == 0;
                     System.out.println(
-                        "{\"ok\":" + (vtxMatch && changedOther == 0)
+                        "{\"ok\":" + allOk
                             + ",\"orig_verts\":" + mO.getVertexCount()
                             + ",\"edit_verts\":" + mE.getVertexCount()
                             + ",\"expected_verts\":" + mE.getExpectedVertexCount()
+                            + ",\"orig_meshes\":" + origCount
+                            + ",\"edit_meshes\":" + editCount
+                            + ",\"orig_materials\":" + mO.getMaterials().size()
+                            + ",\"edit_materials\":" + mE.getMaterials().size()
                             + ",\"vertex_count_exact\":" + vtxMatch
                             + ",\"untouched_other_meshes\":" + untouched
                             + ",\"unexpected_changed_meshes\":" + changedOther
+                            + ",\"missing_textures\":" + missingTextures
+                            + ",\"missing_palettes\":" + missingPalettes
+                            + ",\"edited_material\":" + jsonEscape(editedMatName)
+                            + ",\"edited_texture\":" + jsonEscape(editedTexName)
+                            + ",\"edited_palette\":" + jsonEscape(editedPalName)
                             + "}"
                     );
                     break;

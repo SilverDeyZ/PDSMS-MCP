@@ -1,7 +1,14 @@
-"""Pure-Python lossless Nitro 3D NSBMD (BMD0/MDL0) inspector & surgical grass-quad writer.
+"""Pure-Python lossless Nitro 3D NSBMD (BMD0/MDL0) inspector, grass appender, and egrass injector.
 
-Validated against HeartGold US Route 29/30/31/45/46 chunks and cross-verified with Nds4j
-SoftwareRenderer + GltfExporter (zero distortion outside edited shape, byte-exact no-op).
+Supports TWO lossless native edit paths:
+1. `append_grass_quads_to_nsbmd`: chunk already has a native `egrass` shape -> appends GX quads
+   directly to that shape's display list, preserving all other shapes/materials/nodes/SBC verbatim.
+2. `inject_egrass_material_and_shape`: chunk has NO `egrass` material/shape yet (e.g. Cherrygrove
+   City, New Bark Town, Route 46 Chunk 113), while its AreaData map tileset (`BTX0`) contains
+   `egrass` + `egrass_pl` -> surgically injects a donor `egrass` ResMatData, rebuilds NNS Patricia
+   ResDicts (`mat`, `tex_to_mat`, `pal_to_mat`, `shp`), inserts `MAT + SHP` into `SBC` before
+   `SCALEUP`/`RET`, appends the new `egrass` shape GX display list, and preserves 100% of existing
+   nodes, existing `ResMatData`, and existing shape display lists byte-for-byte.
 """
 
 from __future__ import annotations
@@ -9,8 +16,19 @@ from __future__ import annotations
 import struct
 from dataclasses import dataclass
 
-from pdsms_mcp.hgss.nsbtx import NsbtxIndex, read_nns_dict
+from pdsms_mcp.hgss.nsbtx import (
+    NsbtxIndex,
+    build_nns_dict,
+    patricia_lookup_nns_dict,
+    read_nns_dict,
+)
 from pdsms_mcp.models import ErrorCode, PdsmsError
+
+# Verified canonical 44-byte HeartGold US `egrass` ResMatData (identical across
+# Route 29 Chunk 1 Area 2, Route 30 Chunk 6 Area 2, and Route 46 Chunk 114 Area 9).
+CANONICAL_HGSS_EGRASS_MAT_DATA = bytes.fromhex(
+    "00002c0039e7ff7f0000000081801f00fff81f3f00000300ffffffff0000ce1f100010000010000000100000"
+)
 
 # Nitro 3D GX GPU command parameter word counts
 GX_CMD_PARAMS: dict[int, int] = {
@@ -162,6 +180,20 @@ class NsbmdDocument:
                     return s
         return None
 
+    def extract_material_raw_data(self, material_name: str) -> bytes | None:
+        """Extract the verbatim ResMatData bytes for material_name from this BMD0."""
+        mat_base = self.model_offset + self.ofs_mat
+        mat_dict = read_nns_dict(self.raw, mat_base + 4)
+        for name, raw_off in mat_dict:
+            if name == material_name:
+                rel = struct.unpack("<I", raw_off)[0]
+                abs_off = mat_base + rel
+                _tag, size_field = struct.unpack_from("<HH", self.raw, abs_off)
+                if size_field < 44 or abs_off + size_field > self.model_offset + self.ofs_shp:
+                    return None
+                return self.raw[abs_off : abs_off + size_field]
+        return None
+
     def decode_shape_quads(self, shape_index: int) -> list[list[tuple[float, float, float]]]:
         """Decode vertex primitives (quads/triangles) in model space from a Shape's GX display list."""
         shp = self.shapes[shape_index]
@@ -276,13 +308,11 @@ class NsbmdDocument:
         pos_scale = pos_scale_fx / 4096.0 if pos_scale_fx else 1.0
         n_vtx, n_poly, n_tri, n_quad = struct.unpack_from("<4H", data, m_off + 36)
         bx0, by0, bz0, bxw, byh, bzd = struct.unpack_from("<6h", data, m_off + 44)
-        # Header bounding box uses box_pos_scale at offset 56 (fx32)
         box_scale_fx = struct.unpack_from("<i", data, m_off + 56)[0]
         bscale = (box_scale_fx / 4096.0) / 4096.0 if box_scale_fx else pos_scale / 4096.0
         bbox_min = (bx0 * bscale, by0 * bscale, bz0 * bscale)
         bbox_max = ((bx0 + bxw) * bscale, (by0 + byh) * bscale, (bz0 + bzd) * bscale)
 
-        # Parse Materials & tex/pal bindings
         mat_base = m_off + ofs_mat
         ofs_tex_dict, ofs_pal_dict = struct.unpack_from("<HH", data, mat_base)
         mat_dict = read_nns_dict(data, mat_base + 4)
@@ -311,10 +341,8 @@ class NsbmdDocument:
             for i, (name, _) in enumerate(mat_dict)
         ]
 
-        # Parse SBC to map shape_index -> material_index
         shp_to_mat = _parse_sbc_shape_materials(data[m_off + ofs_sbc : m_off + ofs_mat])
 
-        # Parse Shapes
         shp_base = m_off + ofs_shp
         shp_dict = read_nns_dict(data, shp_base)
         shapes: list[NsbmdShape] = []
@@ -366,51 +394,34 @@ class NsbmdDocument:
         )
 
 
-def _parse_sbc_shape_materials(sbc: bytes) -> dict[int, int]:
-    """Walk Nitro G3D SBC bytecode and record active MAT id for each SHP draw command."""
-    shp_to_mat: dict[int, int] = {}
-    cur_mat: int | None = None
+def _walk_sbc_commands(sbc: bytes) -> list[tuple[int, int, int, bytes]]:
+    """Parse SBC bytecode into [(offset, op, opt, raw_cmd_bytes), ...] stopping at RET (0x01)."""
+    out: list[tuple[int, int, int, bytes]] = []
     pos = 0
     n = len(sbc)
     while pos < n:
+        start = pos
         op_full = sbc[pos]
         op = op_full & 0x1F
         opt = (op_full >> 5) & 0x07
         pos += 1
         if op == 0x00:  # NOP
-            continue
-        if op == 0x01:  # RET
+            pass
+        elif op == 0x01:  # RET
+            out.append((start, op, opt, sbc[start:pos]))
             break
-        if op == 0x02:  # NODE
+        elif op == 0x02:  # NODE
             pos += 2
         elif op == 0x03:  # MTX
             pos += 1
         elif op == 0x04:  # MAT
-            if pos < n:
-                cur_mat = sbc[pos]
             pos += 1
         elif op == 0x05:  # SHP
-            if pos < n and cur_mat is not None:
-                shp_to_mat[sbc[pos]] = cur_mat
             pos += 1
         elif op == 0x06:  # NODEDESC
-            pos += 3
-            if opt & 1:
-                pos += 1
-            if opt & 2:
-                pos += 1
-        elif op == 0x07:  # BB
-            pos += 1
-            if opt & 1:
-                pos += 1
-            if opt & 2:
-                pos += 1
-        elif op == 0x08:  # BBY
-            pos += 1
-            if opt & 1:
-                pos += 1
-            if opt & 2:
-                pos += 1
+            pos += 3 + (1 if opt & 1 else 0) + (1 if opt & 2 else 0)
+        elif op in (0x07, 0x08):  # BB / BBY
+            pos += 1 + (1 if opt & 1 else 0) + (1 if opt & 2 else 0)
         elif op == 0x09:  # NODEMIX
             if pos + 2 <= n:
                 cnt = sbc[pos + 1]
@@ -419,32 +430,39 @@ def _parse_sbc_shape_materials(sbc: bytes) -> dict[int, int]:
                 break
         elif op == 0x0A:  # CALLDL
             pos += 8
-        elif op == 0x0B:  # POSSCALE
-            continue
-        elif op == 0x0C:  # ENVMAP
-            pos += 2
-        elif op == 0x0D:  # PRJMAP
+        elif op == 0x0B:  # POSSCALE (SCALEDOWN / SCALEUP)
+            pass
+        elif op in (0x0C, 0x0D):  # ENVMAP / PRJMAP
             pos += 2
         else:
             break
+        if pos > n:
+            break
+        out.append((start, op, opt, sbc[start:pos]))
+    return out
+
+
+def _parse_sbc_shape_materials(sbc: bytes) -> dict[int, int]:
+    """Walk Nitro G3D SBC bytecode and record active MAT id for each SHP draw command."""
+    shp_to_mat: dict[int, int] = {}
+    cur_mat: int | None = None
+    for _off, op, _opt, raw in _walk_sbc_commands(sbc):
+        if op == 0x04 and len(raw) >= 2:
+            cur_mat = raw[1]
+        elif op == 0x05 and len(raw) >= 2 and cur_mat is not None:
+            shp_to_mat[raw[1]] = cur_mat
     return shp_to_mat
 
 
 def _merge_cells_to_rectangles(cells: list[tuple[int, int]]) -> list[tuple[int, int, int, int]]:
-    """Canonically merge a sorted set of local (lx, lz) cells into minimal axis-aligned rectangles.
-
-    Order-independent: produces identical quads regardless of input cell ordering.
-    Returns list of (lx_min, lz_min, lx_max_incl, lz_max_incl).
-    """
+    """Canonically merge a sorted set of local (lx, lz) cells into minimal axis-aligned rectangles."""
     remaining = set(cells)
     rects: list[tuple[int, int, int, int]] = []
     while remaining:
         lz0, lx0 = min((z, x) for x, z in remaining)
-        # Expand east maximally
         lx1 = lx0
         while (lx1 + 1, lz0) in remaining:
             lx1 += 1
-        # Expand south maximally while full row [lx0..lx1] is present
         lz1 = lz0
         while all((x, lz1 + 1) in remaining for x in range(lx0, lx1 + 1)):
             lz1 += 1
@@ -455,43 +473,26 @@ def _merge_cells_to_rectangles(cells: list[tuple[int, int]]) -> list[tuple[int, 
     return rects
 
 
-def append_grass_quads_to_nsbmd(
-    bmd_bytes: bytes,
+def _build_egrass_gx_dl(
+    rects: list[tuple[int, int, int, int]],
     *,
-    local_cells: list[tuple[int, int]],
     ground_height_model: float,
+    pos_scale: float,
     y_offset: float = 2.0,
     z_offset: float = 2.0,
-) -> tuple[bytes, dict[str, object]]:
-    """Surgically append native HeartGold tall-grass quads into the chunk's `egrass` Shape.
-
-    Preserves 100% of existing nodes, SBC, materials, textures, palettes, and all other
-    shapes' GX display lists byte-for-byte.
-    """
-    if not local_cells:
-        return bmd_bytes, {"added_quads": 0, "added_verts": 0, "delta_bytes": 0}
-
-    doc = NsbmdDocument.from_bytes(bmd_bytes)
-    grass_shape = doc.find_grass_shape()
-    if grass_shape is None:
-        raise PdsmsError(
-            ErrorCode.MODEL_BACKEND_UNVERIFIED,
-            "Chunk NSBMD does not contain a native 'egrass' material/shape; "
-            "cannot safely inject a brand-new material without verified material-table synthesis.",
-            action="choose_chunk_with_native_egrass_or_run_material_injection_spike",
-        )
-
-    rects = _merge_cells_to_rectangles(local_cells)
+    close_prior: bool = False,
+) -> bytes:
+    """Build Nitro 3D GX display list bytecode for native HeartGold `egrass` quads."""
     y = ground_height_model + y_offset
-
-    # Match native Route 29 Shape[8] (`egrass`) GX encoding:
-    # BEGIN_VTXS(1 = GL_QUADS), NORMAL(0, +1, 0 = 0x0007FC00), CCW winding from +Y,
-    # 16 texels per tile UV repeat.
-    gx_cmds: list[tuple[int, list[int]]] = [
-        (0x41, []),            # END_VTXS (close prior primitive cleanly)
-        (0x40, [1]),           # BEGIN_VTXS(GL_QUADS)
-        (0x21, [0x0007FC00]),  # NORMAL(0, +511/512, 0)
-    ]
+    gx_cmds: list[tuple[int, list[int]]] = []
+    if close_prior:
+        gx_cmds.append((0x41, []))  # END_VTXS
+    gx_cmds.extend(
+        [
+            (0x40, [1]),           # BEGIN_VTXS(1 = GL_QUADS)
+            (0x21, [0x0007FC00]),  # NORMAL(0, +511/512, 0)
+        ]
+    )
     for lx0, lz0, lx1, lz1 in rects:
         x0 = lx0 * 16.0 - 256.0
         x1 = (lx1 + 1) * 16.0 - 256.0
@@ -502,18 +503,392 @@ def append_grass_quads_to_nsbmd(
         gx_cmds.extend(
             [
                 _pack_texcoord(0.0, t1),
-                _pack_vtx16(x0, y, z1, doc.pos_scale),
+                _pack_vtx16(x0, y, z1, pos_scale),
                 _pack_texcoord(s1, t1),
-                _pack_vtx16(x1, y, z1, doc.pos_scale),
+                _pack_vtx16(x1, y, z1, pos_scale),
                 _pack_texcoord(s1, 0.0),
-                _pack_vtx16(x1, y, z0, doc.pos_scale),
+                _pack_vtx16(x1, y, z0, pos_scale),
                 _pack_texcoord(0.0, 0.0),
-                _pack_vtx16(x0, y, z0, doc.pos_scale),
+                _pack_vtx16(x0, y, z0, pos_scale),
             ]
         )
     gx_cmds.append((0x41, []))  # END_VTXS
+    return pack_gx_commands(gx_cmds)
 
-    append_bytes = pack_gx_commands(gx_cmds)
+
+def _pad4(data: bytes) -> bytes:
+    rem = len(data) % 4
+    return data if rem == 0 else data + (b"\x00" * (4 - rem))
+
+
+def inject_egrass_material_and_shape(
+    bmd_bytes: bytes,
+    *,
+    local_cells: list[tuple[int, int]],
+    ground_height_model: float,
+    donor_mat_data: bytes = CANONICAL_HGSS_EGRASS_MAT_DATA,
+    material_name: str = "egrass",
+    texture_name: str = "egrass",
+    palette_name: str = "egrass_pl",
+    y_offset: float = 2.0,
+    z_offset: float = 2.0,
+) -> tuple[bytes, dict[str, object]]:
+    """Surgically inject a new `egrass` material, shape, Patricia ResDicts, and SBC draw pair.
+
+    Used when a chunk's BMD0 has NO existing `egrass` shape (e.g. Cherrygrove City Chunk 5,
+    New Bark Town Chunk 0, Route 46 Chunk 113) while its AreaData BTX0 provides `egrass` + `egrass_pl`.
+    Preserves 100% of existing nodes, existing ResMatData blobs, and existing shape display lists.
+    """
+    if not local_cells:
+        return bmd_bytes, {"injected": False, "added_quads": 0, "added_verts": 0, "delta_bytes": 0}
+
+    doc = NsbmdDocument.from_bytes(bmd_bytes)
+    if doc.find_grass_shape() is not None:
+        return append_grass_quads_to_nsbmd(
+            bmd_bytes,
+            local_cells=local_cells,
+            ground_height_model=ground_height_model,
+            y_offset=y_offset,
+            z_offset=z_offset,
+        )
+
+    if doc.n_nodes != 1:
+        raise PdsmsError(
+            ErrorCode.MODEL_BACKEND_UNVERIFIED,
+            f"Multi-node chunk injection not verified (n_nodes={doc.n_nodes})",
+        )
+    if doc.n_materials >= 255 or doc.n_shapes >= 255:
+        raise PdsmsError(
+            ErrorCode.BUDGET_EXCEEDED,
+            f"Material ({doc.n_materials}) or shape ({doc.n_shapes}) count at u8 limit (255)",
+        )
+    if len(donor_mat_data) < 44 or len(donor_mat_data) % 4 != 0:
+        raise PdsmsError(
+            ErrorCode.INVALID_OPERATION,
+            f"Invalid donor ResMatData length: {len(donor_mat_data)}",
+        )
+
+    # Verify model is the sole model in MDL0 (true for all HGSS terrain chunks)
+    mdl_models = read_nns_dict(bmd_bytes, doc.mdl0_offset + 8)
+    if len(mdl_models) != 1:
+        raise PdsmsError(
+            ErrorCode.MODEL_BACKEND_UNVERIFIED,
+            f"Expected 1 model in MDL0, found {len(mdl_models)}",
+        )
+
+    # 1. Build new SBC inserting MAT(new_mat_idx) + SHP(new_shp_idx) before SCALEUP (0x2B) or RET (0x01)
+    old_sbc = bmd_bytes[doc.model_offset + doc.ofs_sbc : doc.model_offset + doc.ofs_mat]
+    sbc_cmds = _walk_sbc_commands(old_sbc)
+    if not sbc_cmds or sbc_cmds[-1][1] != 0x01:
+        raise PdsmsError(
+            ErrorCode.MODEL_BACKEND_UNVERIFIED,
+            "Unrecognized SBC bytecode terminator (missing RET 0x01)",
+        )
+
+    existing_mat_names = {m.name for m in doc.materials}
+    new_mat_name = material_name
+    if new_mat_name in existing_mat_names:
+        # Rare edge case: material name exists without shape -> reuse its index!
+        reuse_mat_idx = next(m.index for m in doc.materials if m.name == new_mat_name)
+        mat_added = False
+        new_mat_idx = reuse_mat_idx
+    else:
+        mat_added = True
+        new_mat_idx = doc.n_materials
+
+    existing_shp_names = {s.name for s in doc.shapes}
+    new_shp_idx = doc.n_shapes
+    cand_shp_name = f"polygon{new_shp_idx}"
+    if cand_shp_name in existing_shp_names:
+        cand_shp_name = f"egrass_p{new_shp_idx}"
+    new_shp_name = cand_shp_name[:16]
+
+    # Insert right before trailing SCALEUP (op=0x0B, opt=1 -> byte 0x2B) if present, else before RET (0x01)
+    insert_cmd_idx = len(sbc_cmds) - 1
+    if insert_cmd_idx > 0 and sbc_cmds[insert_cmd_idx - 1][3] == b"\x2b":
+        insert_cmd_idx -= 1
+
+    sbc_parts = [c[3] for c in sbc_cmds[:insert_cmd_idx]]
+    sbc_parts.append(bytes([0x04, new_mat_idx, 0x05, new_shp_idx]))
+    sbc_parts.extend(c[3] for c in sbc_cmds[insert_cmd_idx:])
+    new_sbc = _pad4(b"".join(sbc_parts))
+
+    # 2. Rebuild MatSection preserving ALL existing ResMatData blobs verbatim!
+    mat_base = doc.model_offset + doc.ofs_mat
+    mat_sec_end = doc.model_offset + doc.ofs_shp
+    old_ofs_tex, old_ofs_pal = struct.unpack_from("<HH", bmd_bytes, mat_base)
+    old_mat_dict = read_nns_dict(bmd_bytes, mat_base + 4)
+    old_tex_dict = read_nns_dict(bmd_bytes, mat_base + old_ofs_tex) if old_ofs_tex else []
+    old_pal_dict = read_nns_dict(bmd_bytes, mat_base + old_ofs_pal) if old_ofs_pal else []
+
+    # Extract every existing ResMatData verbatim using its own u16 size field (fallback to span)
+    old_mat_rels = [struct.unpack("<I", raw_off)[0] for _, raw_off in old_mat_dict]
+    sorted_rels = sorted(set(old_mat_rels))
+    mat_data_blobs: list[bytes] = []
+    for idx_m, rel in enumerate(old_mat_rels):
+        abs_m = mat_base + rel
+        nxt = next((o for o in sorted_rels if o > rel), mat_sec_end - mat_base)
+        _tag, msz = struct.unpack_from("<HH", bmd_bytes, abs_m)
+        # Preserve exact span up to next material (or size field if valid and <= span)
+        span = nxt - rel
+        blob_len = span if span >= 44 else msz
+        mat_data_blobs.append(bmd_bytes[abs_m : abs_m + blob_len])
+
+    mat_names_new = [n for n, _ in old_mat_dict]
+    if mat_added:
+        mat_names_new.append(new_mat_name)
+        mat_data_blobs.append(donor_mat_data)
+
+    # Rebuild tex_to_mat and pal_to_mat mapping lists
+    tex_map: list[tuple[str, list[int], int]] = []
+    for tname, traw in old_tex_dict:
+        ofs_l, num_m, bound = struct.unpack("<HBB", traw)
+        mids = list(bmd_bytes[mat_base + ofs_l : mat_base + ofs_l + num_m])
+        tex_map.append((tname, mids, bound))
+    if mat_added:
+        hit_t = next((i for i, (tn, _, _) in enumerate(tex_map) if tn == texture_name), None)
+        if hit_t is not None:
+            tn, mids, bound = tex_map[hit_t]
+            if new_mat_idx not in mids:
+                mids = mids + [new_mat_idx]
+            tex_map[hit_t] = (tn, mids, bound)
+        else:
+            tex_map.append((texture_name, [new_mat_idx], 0))
+
+    pal_map: list[tuple[str, list[int], int]] = []
+    for pname, praw in old_pal_dict:
+        ofs_l, num_m, bound = struct.unpack("<HBB", praw)
+        mids = list(bmd_bytes[mat_base + ofs_l : mat_base + ofs_l + num_m])
+        pal_map.append((pname, mids, bound))
+    if mat_added:
+        hit_p = next((i for i, (pn, _, _) in enumerate(pal_map) if pn == palette_name), None)
+        if hit_p is not None:
+            pn, mids, bound = pal_map[hit_p]
+            if new_mat_idx not in mids:
+                mids = mids + [new_mat_idx]
+            pal_map[hit_p] = (pn, mids, bound)
+        else:
+            pal_map.append((palette_name, [new_mat_idx], 0))
+
+    # Measure sizes to compute exact offsets inside MatSection
+    dummy_mat_dict = build_nns_dict([(n, b"\x00\x00\x00\x00") for n in mat_names_new])
+    dummy_tex_dict = build_nns_dict([(tn, b"\x00\x00\x00\x00") for tn, _, _ in tex_map])
+    dummy_pal_dict = build_nns_dict([(pn, b"\x00\x00\x00\x00") for pn, _, _ in pal_map])
+
+    new_ofs_tex = 4 + len(dummy_mat_dict)
+    new_ofs_pal = new_ofs_tex + len(dummy_tex_dict)
+    id_lists_start = new_ofs_pal + len(dummy_pal_dict)
+
+    id_lists_blob = bytearray()
+    tex_dict_entries: list[tuple[str, bytes]] = []
+    for tn, mids, bound in tex_map:
+        ofs_l = id_lists_start + len(id_lists_blob)
+        id_lists_blob.extend(bytes(mids))
+        tex_dict_entries.append((tn, struct.pack("<HBB", ofs_l, len(mids), bound)))
+
+    pal_dict_entries: list[tuple[str, bytes]] = []
+    for pn, mids, bound in pal_map:
+        ofs_l = id_lists_start + len(id_lists_blob)
+        id_lists_blob.extend(bytes(mids))
+        pal_dict_entries.append((pn, struct.pack("<HBB", ofs_l, len(mids), bound)))
+
+    # Pad id_lists_blob to 4-byte boundary before ResMatData array
+    id_lists_padded = _pad4(bytes(id_lists_blob))
+    mat_data_start = id_lists_start + len(id_lists_padded)
+
+    mat_dict_entries: list[tuple[str, bytes]] = []
+    cur_m_off = mat_data_start
+    for name, blob in zip(mat_names_new, mat_data_blobs):
+        mat_dict_entries.append((name, struct.pack("<I", cur_m_off)))
+        cur_m_off += len(blob)
+
+    final_mat_dict = build_nns_dict(mat_dict_entries)
+    final_tex_dict = build_nns_dict(tex_dict_entries)
+    final_pal_dict = build_nns_dict(pal_dict_entries)
+    assert len(final_mat_dict) == len(dummy_mat_dict)
+    assert len(final_tex_dict) == len(dummy_tex_dict)
+    assert len(final_pal_dict) == len(dummy_pal_dict)
+
+    new_mat_section = _pad4(
+        struct.pack("<HH", new_ofs_tex, new_ofs_pal)
+        + final_mat_dict
+        + final_tex_dict
+        + final_pal_dict
+        + id_lists_padded
+        + b"".join(mat_data_blobs)
+    )
+
+    # 3. Rebuild ShpSection preserving ALL existing 16B shape headers (flags) & GX display lists verbatim!
+    rects = _merge_cells_to_rectangles(local_cells)
+    new_dl = _build_egrass_gx_dl(
+        rects,
+        ground_height_model=ground_height_model,
+        pos_scale=doc.pos_scale,
+        y_offset=y_offset,
+        z_offset=z_offset,
+        close_prior=False,
+    )
+    n_quads = len(rects)
+    n_verts = n_quads * 4
+
+    old_shp_names = [s.name for s in doc.shapes]
+    old_shp_meta: list[tuple[int, int, int, bytes]] = []
+    for s in doc.shapes:
+        tag, ssz, flags, _od, _sd = struct.unpack_from("<HHIII", bmd_bytes, s.header_offset)
+        dl_raw = bmd_bytes[s.dl_offset_abs : s.dl_offset_abs + s.dl_size]
+        old_shp_meta.append((tag, ssz, flags, dl_raw))
+
+    all_shp_names = old_shp_names + [new_shp_name]
+    all_shp_meta = old_shp_meta + [(0, 16, 0x5, new_dl)]
+
+    dummy_shp_dict = build_nns_dict([(n, b"\x00\x00\x00\x00") for n in all_shp_names])
+    shp_hdrs_start = len(dummy_shp_dict)
+    shp_dict_entries = [
+        (n, struct.pack("<I", shp_hdrs_start + i * 16)) for i, n in enumerate(all_shp_names)
+    ]
+    final_shp_dict = build_nns_dict(shp_dict_entries)
+    assert len(final_shp_dict) == len(dummy_shp_dict)
+
+    dl_cursor = shp_hdrs_start + len(all_shp_meta) * 16
+    shp_hdrs = bytearray()
+    dl_blobs = bytearray()
+    for i, (tag, ssz, flags, dl_raw) in enumerate(all_shp_meta):
+        soff = shp_hdrs_start + i * 16
+        ofs_dl = dl_cursor - soff
+        shp_hdrs.extend(struct.pack("<HHIII", tag, ssz, flags, ofs_dl, len(dl_raw)))
+        dl_blobs.extend(dl_raw)
+        dl_cursor += len(dl_raw)
+
+    new_shp_section = _pad4(final_shp_dict + bytes(shp_hdrs) + bytes(dl_blobs))
+
+    # 4. Reassemble Model0 preserving Nodes section (64..ofs_sbc) & any EVP tail (ofs_evp..model_size) verbatim!
+    nodes_section = bmd_bytes[doc.model_offset + 64 : doc.model_offset + doc.ofs_sbc]
+    evp_tail = bmd_bytes[doc.model_offset + doc.ofs_evp : doc.model_offset + doc.model_size]
+
+    new_ofs_sbc = 64 + len(nodes_section)
+    new_ofs_mat = new_ofs_sbc + len(new_sbc)
+    new_ofs_shp = new_ofs_mat + len(new_mat_section)
+    new_ofs_evp = new_ofs_shp + len(new_shp_section)
+    new_model_size = new_ofs_evp + len(evp_tail)
+
+    m_hdr = bytearray(bmd_bytes[doc.model_offset : doc.model_offset + 64])
+    struct.pack_into("<5I", m_hdr, 0, new_model_size, new_ofs_sbc, new_ofs_mat, new_ofs_shp, new_ofs_evp)
+    m_hdr[24] = len(mat_names_new)
+    m_hdr[25] = len(all_shp_names)
+    struct.pack_into(
+        "<4H",
+        m_hdr,
+        36,
+        doc.num_vertices + n_verts,
+        doc.num_polygons + n_quads,
+        doc.num_triangles,
+        doc.num_quads + n_quads,
+    )
+
+    new_model_blob = bytes(m_hdr) + nodes_section + new_sbc + new_mat_section + new_shp_section + evp_tail
+    delta = len(new_model_blob) - doc.model_size
+
+    # 5. Reassemble BMD0 container cleanly (preserve everything before model_offset and after model_end!)
+    model_end = doc.model_offset + doc.model_size
+    prefix = bytearray(bmd_bytes[: doc.model_offset])
+    suffix = bmd_bytes[model_end:]
+    struct.pack_into("<I", prefix, doc.mdl0_offset + 4, doc.mdl0_size + delta)
+    struct.pack_into("<I", prefix, 8, doc.file_size + delta)
+    for b in range(doc.n_blocks):
+        bo = struct.unpack_from("<I", prefix, 16 + b * 4)[0]
+        if bo >= model_end:
+            struct.pack_into("<I", prefix, 16 + b * 4, bo + delta)
+
+    edited = bytes(prefix) + new_model_blob + suffix
+
+    # 6. Strict post-write verification: re-parse + Patricia lookups + untouched original shape DLs!
+    vdoc = NsbmdDocument.from_bytes(edited)
+    if vdoc.num_vertices != doc.num_vertices + n_verts:
+        raise PdsmsError(ErrorCode.INVALID_OPERATION, "Post-injection vertex count mismatch")
+    if vdoc.n_shapes != doc.n_shapes + 1:
+        raise PdsmsError(ErrorCode.INVALID_OPERATION, "Post-injection shape count mismatch")
+    v_mat_base = vdoc.model_offset + vdoc.ofs_mat
+    v_tex_off, v_pal_off = struct.unpack_from("<HH", edited, v_mat_base)
+    if patricia_lookup_nns_dict(edited, v_mat_base + 4, new_mat_name) != new_mat_idx:
+        raise PdsmsError(ErrorCode.INVALID_OPERATION, "Patricia lookup failed for injected material")
+    if patricia_lookup_nns_dict(edited, v_mat_base + v_tex_off, texture_name) < 0:
+        raise PdsmsError(ErrorCode.INVALID_OPERATION, "Patricia lookup failed for injected texture")
+    if patricia_lookup_nns_dict(edited, v_mat_base + v_pal_off, palette_name) < 0:
+        raise PdsmsError(ErrorCode.INVALID_OPERATION, "Patricia lookup failed for injected palette")
+    if patricia_lookup_nns_dict(edited, vdoc.model_offset + vdoc.ofs_shp, new_shp_name) != new_shp_idx:
+        raise PdsmsError(ErrorCode.INVALID_OPERATION, "Patricia lookup failed for injected shape")
+    for orig_s, new_s in zip(doc.shapes, vdoc.shapes[: doc.n_shapes]):
+        orig_dl = bmd_bytes[orig_s.dl_offset_abs : orig_s.dl_offset_abs + orig_s.dl_size]
+        new_dl_v = edited[new_s.dl_offset_abs : new_s.dl_offset_abs + new_s.dl_size]
+        if orig_dl != new_dl_v:
+            raise PdsmsError(ErrorCode.INVALID_OPERATION, f"Original shape {orig_s.index} DL mutated during injection")
+
+    return edited, {
+        "mode": "inject_new_egrass_material_shape",
+        "injected_material": mat_added,
+        "material_index": new_mat_idx,
+        "material_name": new_mat_name,
+        "texture_name": texture_name,
+        "palette_name": palette_name,
+        "shape_index": new_shp_idx,
+        "shape_name": new_shp_name,
+        "rectangles": [list(r) for r in rects],
+        "added_quads": n_quads,
+        "added_verts": n_verts,
+        "delta_bytes": delta,
+        "new_total_verts": vdoc.num_vertices,
+        "new_total_polys": vdoc.num_polygons,
+        "new_material_count": vdoc.n_materials,
+        "new_shape_count": vdoc.n_shapes,
+    }
+
+
+def append_grass_quads_to_nsbmd(
+    bmd_bytes: bytes,
+    *,
+    local_cells: list[tuple[int, int]],
+    ground_height_model: float,
+    y_offset: float = 2.0,
+    z_offset: float = 2.0,
+    allow_material_injection: bool = False,
+    donor_mat_data: bytes = CANONICAL_HGSS_EGRASS_MAT_DATA,
+) -> tuple[bytes, dict[str, object]]:
+    """Surgically append native HeartGold tall-grass quads into the chunk's `egrass` Shape.
+
+    If the chunk has no `egrass` shape yet:
+    - When `allow_material_injection=True`, delegates to `inject_egrass_material_and_shape`.
+    - Otherwise raises `MODEL_BACKEND_UNVERIFIED` (strict safety default).
+    """
+    if not local_cells:
+        return bmd_bytes, {"added_quads": 0, "added_verts": 0, "delta_bytes": 0}
+
+    doc = NsbmdDocument.from_bytes(bmd_bytes)
+    grass_shape = doc.find_grass_shape()
+    if grass_shape is None:
+        if allow_material_injection:
+            return inject_egrass_material_and_shape(
+                bmd_bytes,
+                local_cells=local_cells,
+                ground_height_model=ground_height_model,
+                donor_mat_data=donor_mat_data,
+                y_offset=y_offset,
+                z_offset=z_offset,
+            )
+        raise PdsmsError(
+            ErrorCode.MODEL_BACKEND_UNVERIFIED,
+            "Chunk NSBMD does not contain a native 'egrass' material/shape and material injection was not authorized.",
+            action="verify_area_btx0_contains_egrass_and_enable_injection",
+        )
+
+    rects = _merge_cells_to_rectangles(local_cells)
+    append_bytes = _build_egrass_gx_dl(
+        rects,
+        ground_height_model=ground_height_model,
+        pos_scale=doc.pos_scale,
+        y_offset=y_offset,
+        z_offset=z_offset,
+        close_prior=True,
+    )
     delta = len(append_bytes)
     n_quads = len(rects)
     n_verts = n_quads * 4
@@ -521,7 +896,6 @@ def append_grass_quads_to_nsbmd(
     buf = bytearray(bmd_bytes)
     insert_at = grass_shape.dl_offset_abs + grass_shape.dl_size
 
-    # Shift ofs_dl for every shape whose DL starts at or after insert_at; grow grass_shape.size_dl
     for shp in doc.shapes:
         soff = shp.header_offset
         _, _, _, od, sd = struct.unpack_from("<HHIII", buf, soff)
@@ -530,7 +904,6 @@ def append_grass_quads_to_nsbmd(
         elif soff + od >= insert_at:
             struct.pack_into("<I", buf, soff + 8, od + delta)
 
-    # Update ModelInfo sizes and primitive counts
     struct.pack_into("<I", buf, doc.model_offset + 0, doc.model_size + delta)
     if doc.model_offset + doc.ofs_evp >= insert_at:
         struct.pack_into("<I", buf, doc.model_offset + 16, doc.ofs_evp + delta)
@@ -544,7 +917,6 @@ def append_grass_quads_to_nsbmd(
         doc.num_quads + n_quads,
     )
 
-    # Update MDL0 block size, BMD0 total file size, and any later blocks
     struct.pack_into("<I", buf, doc.mdl0_offset + 4, doc.mdl0_size + delta)
     struct.pack_into("<I", buf, 8, doc.file_size + delta)
     for b in range(doc.n_blocks):
@@ -553,12 +925,12 @@ def append_grass_quads_to_nsbmd(
             struct.pack_into("<I", buf, 16 + b * 4, bo + delta)
 
     edited = bytes(buf[:insert_at]) + append_bytes + bytes(buf[insert_at:])
-    # Parse-after-write sanity verification
     verify_doc = NsbmdDocument.from_bytes(edited)
     if verify_doc.num_vertices != doc.num_vertices + n_verts:
         raise PdsmsError(ErrorCode.INVALID_OPERATION, "Post-write NSBMD vertex verification failed")
 
     return edited, {
+        "mode": "append_existing_egrass",
         "shape_index": grass_shape.index,
         "shape_name": grass_shape.name,
         "material_name": grass_shape.material_name,
@@ -577,11 +949,7 @@ def remove_grass_quads_from_nsbmd(
     *,
     local_cells: list[tuple[int, int]],
 ) -> tuple[bytes, dict[str, object]]:
-    """Surgically remove native `egrass` quads whose footprint overlaps local_cells.
-
-    Rebuilds ONLY the `egrass` shape display list from surviving quads (splitting partial
-    overlaps into remaining unit cells) while preserving all other shapes byte-for-byte.
-    """
+    """Surgically remove native `egrass` quads whose footprint overlaps local_cells."""
     doc = NsbmdDocument.from_bytes(bmd_bytes)
     grass_shape = doc.find_grass_shape()
     if grass_shape is None:
@@ -589,7 +957,6 @@ def remove_grass_quads_from_nsbmd(
 
     remove_set = set(local_cells)
     existing_quads = doc.decode_shape_quads(grass_shape.index)
-    # Collect surviving per-cell (lx, lz, y) entries and untouched quads
     surviving_quads: list[tuple[float, float, float, float, float]] = []
     removed_count = 0
     for quad in existing_quads:
@@ -601,7 +968,6 @@ def remove_grass_quads_from_nsbmd(
         x0, x1 = min(xs), max(xs)
         z0, z1 = min(zs), max(zs)
         y_avg = sum(ys) / 4.0
-        # Determine covered local tiles (accounting for +2 Z shift)
         lx0 = max(0, int(round((x0 + 256.0) / 16.0)))
         lx1 = min(31, int(round((x1 + 256.0) / 16.0)) - 1)
         lz0 = max(0, int(round((z0 - 2.0 + 256.0) / 16.0)))

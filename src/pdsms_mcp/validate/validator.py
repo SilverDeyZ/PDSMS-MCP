@@ -1,4 +1,4 @@
-"""Deterministic transaction validator computing reproducible validation_digest."""
+"""Deterministic transaction validator distinguishing geometry validity vs in-game playability."""
 
 from __future__ import annotations
 
@@ -34,6 +34,16 @@ class TransactionValidator:
         self.catalog = AssetCatalog(world)
         self.java_worker = java_worker or Java3dWorker()
 
+    def _resolve_chunk_map_tileset(self, land_id: int, affected_maps: list[MapRef]) -> tuple[int | None, bytes | None]:
+        for mref in affected_maps:
+            hdr = self.world.get_header(mref.header_id)
+            mat = self.world.get_matrix(hdr.matrix_id)
+            if any(lid == land_id for _mx, _mz, lid in mat.cells_for_header(hdr.header_id)):
+                area = self.world.areas.get(hdr.area_data_bank)
+                if area and 0 <= area.map_tileset < len(self.world.map_tex_narc.members):
+                    return area.map_tileset, self.world.map_tex_narc.members[area.map_tileset]
+        return None, None
+
     def validate(
         self,
         *,
@@ -42,22 +52,25 @@ class TransactionValidator:
         staged_chunks: dict[int, bytes],
         affected_maps: list[MapRef],
         edited_grass_shapes: dict[int, int] | None = None,
+        handoffs: list[dict[str, Any]] | None = None,
         badge_profiles: list[list[str]] | None = None,
         extra_blockers: list[ValidationIssue] | None = None,
         extra_warnings: list[ValidationIssue] | None = None,
     ) -> ValidationReport:
         blockers: list[ValidationIssue] = list(extra_blockers or [])
+        playability_blockers: list[ValidationIssue] = []
         warnings: list[ValidationIssue] = list(extra_warnings or [])
         member_diffs: list[MemberDiff] = []
         checks: dict[str, Any] = {
             "binary_parse_after_write": True,
             "bdhc_integrity": True,
+            "material_textures_verified": {},
             "ds_budget": {},
             "java_nds4j_oracle": {},
             "reachability": {},
         }
 
-        # 1. Per-chunk binary, geometry, BDHC, DS budget, and independent Java Nds4j oracle verification
+        # 1. Per-chunk binary, geometry, texture/palette, BDHC, DS budget, and Nds4j oracle verification
         for lid in sorted(staged_chunks):
             after_raw = staged_chunks[lid]
             before_chunk = self.world.get_chunk(lid)
@@ -75,7 +88,6 @@ class TransactionValidator:
                 )
                 continue
 
-            # Re-serialize check
             if after_chunk.to_bytes() != after_raw:
                 checks["binary_parse_after_write"] = False
                 blockers.append(
@@ -117,9 +129,40 @@ class TransactionValidator:
                         )
                     )
 
-            # NSBMD parse + DS geometry budget check
+            # NSBMD parse + material/texture/palette resolution against AreaData BTX0 + DS budget
             b_doc = NsbmdDocument.from_bytes(before_chunk.nsbmd_raw)
             a_doc = NsbmdDocument.from_bytes(after_chunk.nsbmd_raw)
+            ts_id, btx_bytes = self._resolve_chunk_map_tileset(lid, affected_maps)
+            if ts_id is not None:
+                mtex = self.world.get_map_textures(ts_id)
+                avail_t = set(mtex.texture_set)
+                avail_p = set(mtex.palette_set)
+                if a_doc.embedded_textures:
+                    avail_t |= a_doc.embedded_textures.texture_set
+                    avail_p |= a_doc.embedded_textures.palette_set
+                missing_t = [t for t in a_doc.texture_names if t not in avail_t]
+                missing_p = [p for p in a_doc.palette_names if p not in avail_p]
+                checks["material_textures_verified"][str(lid)] = {
+                    "map_tileset": ts_id,
+                    "before_materials": b_doc.n_materials,
+                    "after_materials": a_doc.n_materials,
+                    "before_shapes": b_doc.n_shapes,
+                    "after_shapes": a_doc.n_shapes,
+                    "missing_textures": missing_t,
+                    "missing_palettes": missing_p,
+                }
+                if missing_t or missing_p:
+                    blockers.append(
+                        ValidationIssue(
+                            code=ErrorCode.TEXTURE_MISSING.value,
+                            severity="blocker",
+                            message=(
+                                f"Chunk {lid} NSBMD references textures/palettes missing from "
+                                f"map_tileset {ts_id}: textures={missing_t}, palettes={missing_p}"
+                            ),
+                        )
+                    )
+
             prof = self.world.profile
             checks["ds_budget"][str(lid)] = {
                 "before_verts": b_doc.num_vertices,
@@ -161,11 +204,14 @@ class TransactionValidator:
                     )
                 )
 
-            # Optional independent Java Nds4j verification when NSBMD changed
+            # Independent Java Nds4j 3D oracle verification when NSBMD changed
             if b_sec["nsbmd"] != a_sec["nsbmd"] and self.java_worker.available:
                 allowed_shp = (edited_grass_shapes or {}).get(lid, -1)
                 jres = self.java_worker.verify_nsbmd_edit(
-                    before_chunk.nsbmd_raw, after_chunk.nsbmd_raw, allowed_shp
+                    before_chunk.nsbmd_raw,
+                    after_chunk.nsbmd_raw,
+                    allowed_shp,
+                    btx_bytes=btx_bytes,
                 )
                 checks["java_nds4j_oracle"][str(lid)] = jres
                 if not jres.get("ok"):
@@ -186,7 +232,6 @@ class TransactionValidator:
                 continue
             seen_maps.add(key)
 
-            # Verify every building prop on map is area/texture compatible
             hdr = self.world.get_header(mref.header_id)
             mat = self.world.get_matrix(hdr.matrix_id)
             for _mx, _mz, lid in mat.cells_for_header(hdr.header_id):
@@ -278,13 +323,42 @@ class TransactionValidator:
                 )
             checks["reachability"][str(mref.header_id)] = map_reach_report
 
-        status = "valid" if not blockers else "blocked"
+        # 3. Separate playability gating for unresolved gameplay handoffs (e.g. walk_rate == 0)
+        unresolved = [h for h in (handoffs or []) if not h.get("auto_applied", False)]
+        for h in unresolved:
+            playability_blockers.append(
+                ValidationIssue(
+                    code=ErrorCode.ENCOUNTER_HANDOFF_REQUIRED.value,
+                    severity="blocker",
+                    message=(
+                        f"Geometry/binary valid, but NOT playable in-game until {h.get('owner', 'hg-engine/DSPRE')} "
+                        f"resolves {h.get('handoff_type')}: {h.get('reason')}"
+                    ),
+                    action=h.get("action_required"),
+                    details=h,
+                )
+            )
+            warnings.append(
+                ValidationIssue(
+                    code=ErrorCode.ENCOUNTER_HANDOFF_REQUIRED.value,
+                    severity="warning",
+                    message=(
+                        f"Unresolved handoff on {h.get('target_map_name')} (header {h.get('target_header_id')}): "
+                        "patch is NOT playable for wild encounters until encounter table is configured."
+                    ),
+                )
+            )
+
+        geometry_valid = len(blockers) == 0
+        playable_ready = geometry_valid and len(playability_blockers) == 0
+        status = "valid" if geometry_valid else "blocked"
         digest: str | None = None
-        if status == "valid":
+        if geometry_valid:
             digest_payload = {
                 "tx_id": tx_id,
                 "revision": revision,
                 "rom_sha256": self.world.rom.sha256,
+                "playable_ready": playable_ready,
                 "diffs": [
                     (d.archive, d.member_id, d.before_sha256, d.after_sha256)
                     for d in member_diffs
@@ -298,7 +372,11 @@ class TransactionValidator:
             tx_id=tx_id,
             revision=revision,
             status=status,
+            geometry_valid=geometry_valid,
+            playable_ready=playable_ready,
             blockers=blockers,
+            playability_blockers=playability_blockers,
+            unresolved_handoffs=unresolved,
             warnings=warnings,
             checks=checks,
             member_diffs=member_diffs,

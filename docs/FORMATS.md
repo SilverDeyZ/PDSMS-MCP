@@ -64,6 +64,14 @@ Height evaluation for a plate covering `(tx, tz)`:
 
 ## 6. Native `egrass` Surgical Mesh Edit (`BMD0/MDL0`)
 
-- Locates the chunk's existing `egrass` material/shape via `MDL0` `ResMat` + `SBC` (`MAT` → `SHP`) traversal.
-- Canonically merges target local cells into minimal rectangles and appends `END_VTXS`, `BEGIN_VTXS(1 = GL_QUADS)`, `NORMAL(0x0007FC00)`, and 4× `(TEXCOORD, VTX_16)` per quad at `Y = ground_height_model + 2.0`, `Z_shift = +2.0`, `16 texels/tile` UV repeat.
-- Shifts `ofs_dl` of subsequent shapes, increments `ModelInfo` counts (`num_vertices`, `num_polygons`, `num_quads`), updates `MDL0.size` and `BMD0.file_size`. All other shapes, materials, nodes, and SBC remain byte-identical.
+1. **Append to existing `egrass` shape** (e.g. Route 29/30/31/45):
+   - Locates the chunk's existing `egrass` material/shape via `MDL0` `ResMat` + `SBC` (`MAT` → `SHP`) traversal.
+   - Canonically merges target local cells into minimal rectangles and appends `END_VTXS`, `BEGIN_VTXS(1 = GL_QUADS)`, `NORMAL(0x0007FC00)`, and 4× `(TEXCOORD, VTX_16)` per quad at `Y = ground_height_model + 2.0`, `Z_shift = +2.0`, `16 texels/tile` UV repeat.
+   - Shifts `ofs_dl` of subsequent shapes, increments `ModelInfo` counts (`num_vertices`, `num_polygons`, `num_quads`), updates `MDL0.size` and `BMD0.file_size`. All other shapes, materials, nodes, and SBC remain byte-identical.
+
+2. **Full `egrass` material + shape + Patricia `ResDict` + `SBC` injection** (P0.1, e.g. Cherrygrove City Chunk 5, Route 46 Chunk 113):
+   - Verifies that the chunk's `AreaData.map_tileset` `BTX0` already contains both `egrass` (texture) and `egrass_pl` (palette) — never mutates shared texture packs silently.
+   - Extracts the verbatim 44-byte `egrass` `ResMatData` from a donor chunk sharing the same `AreaData` (falling back to the verified canonical HGSS 44-byte `egrass` `ResMatData`).
+   - Rebuilds the four NNS G3D `ResDict` tables (`mat`, `tex_to_mat`, `pal_to_mat`, `shp`) with genuine pre-order **Patricia tries** (self-verified via `patricia_lookup_nns_dict` matching DS runtime `NNS_G3dGetResDataByName`), inserts `MAT(new_mat_idx) SHP(new_shp_idx)` into `SBC` before `SCALEUP (0x2B)` / `RET (0x01)`, and appends the new shape header + GX display list.
+   - Preserves **100% of existing nodes, existing `ResMatData` blobs, existing shape GX display lists, `BDHC`, `BLD`, and `extra` sections byte-for-byte**.
+

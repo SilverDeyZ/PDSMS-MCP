@@ -128,3 +128,48 @@ def test_permissions_semantic_decoding() -> None:
     assert not g.solid and g.encounter_capable
     blocked_g = decode_permission_word(0x8002)
     assert blocked_g.solid and not blocked_g.encounter_capable
+
+
+def test_nns_patricia_resdict_build_and_ds_lookup() -> None:
+    import struct
+    from pdsms_mcp.hgss.nsbtx import build_nns_dict, patricia_lookup_nns_dict, read_nns_dict
+
+    names = [
+        "pond_on", "tree01", "tree01_un", "road01", "road01_r",
+        "grass01", "grass02", "allpeak", "egrass", "egrass_pl",
+        "flower03", "cliff01", "bridge_a", "fence_w",
+    ]
+    entries = [(n, struct.pack("<I", i * 16)) for i, n in enumerate(names)]
+    raw = build_nns_dict(entries)
+    read_back = read_nns_dict(raw, 0)
+    assert [n for n, _ in read_back] == names
+    for i, n in enumerate(names):
+        assert patricia_lookup_nns_dict(raw, 0, n) == i
+    assert patricia_lookup_nns_dict(raw, 0, "does_not_exist") == -1
+
+
+def test_nsbmd_egrass_material_and_shape_injection_synthetic() -> None:
+    from pdsms_mcp.hgss.nsbmd import inject_egrass_material_and_shape
+
+    bmd_no_grass = build_synthetic_nsbmd(include_egrass=False, texture_name="ground_tx", palette_name="ground_pl")
+    orig_doc = NsbmdDocument.from_bytes(bmd_no_grass)
+    assert orig_doc.find_grass_shape() is None
+    assert orig_doc.n_materials == 1 and orig_doc.n_shapes == 1
+
+    cells = [(3, 20), (4, 20), (5, 20), (3, 21), (4, 21), (5, 21)]
+    edited, info = inject_egrass_material_and_shape(bmd_no_grass, local_cells=cells, ground_height_model=16.0)
+    assert info["mode"] == "inject_new_egrass_material_shape"
+    assert info["injected_material"] is True
+    assert info["added_verts"] == 4
+    assert info["added_quads"] == 1
+
+    new_doc = NsbmdDocument.from_bytes(edited)
+    assert new_doc.n_materials == 2
+    assert new_doc.n_shapes == 2
+    gshp = new_doc.find_grass_shape()
+    assert gshp is not None and gshp.material_name == "egrass"
+    # Original ground shape display list must remain 100% byte-identical
+    orig_dl0 = bmd_no_grass[orig_doc.shapes[0].dl_offset_abs : orig_doc.shapes[0].dl_offset_abs + orig_doc.shapes[0].dl_size]
+    new_dl0 = edited[new_doc.shapes[0].dl_offset_abs : new_doc.shapes[0].dl_offset_abs + new_doc.shapes[0].dl_size]
+    assert orig_dl0 == new_dl0
+

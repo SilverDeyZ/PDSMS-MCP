@@ -77,8 +77,13 @@ def export_patch_bundle(
             }
         )
 
+    last_val = state.get("last_validation") or {}
+    geometry_valid = bool(last_val.get("geometry_valid", True))
+    playable_ready = bool(last_val.get("playable_ready", not state.get("handoffs")))
+    playability_blockers = last_val.get("playability_blockers", [])
+
     manifest = {
-        "schema_version": "1.0",
+        "schema_version": "1.1",
         "bundle_id": bundle_id,
         "created_at": datetime.now(timezone.utc).isoformat(),
         "pdsms_mcp_version": __version__,
@@ -90,6 +95,9 @@ def export_patch_bundle(
         "tx_revision": state["revision"],
         "title": state["title"],
         "validation_digest": validation_digest,
+        "geometry_valid": geometry_valid,
+        "playable_ready": playable_ready,
+        "playability_blockers": playability_blockers,
         "write_set": [
             {"archive": e["archive"], "member_id": e["member_id"]} for e in member_entries
         ],
@@ -109,25 +117,46 @@ def export_patch_bundle(
         },
     }
 
+    qa_steps = [
+        "Apply bundle to isolated hg-engine filesys NARC (a/0/6/5) using `pdsms-cli apply-narc`.",
+        "Run `pdsms-cli verify-narc` to confirm only write_set members changed and all other 675 members are byte-identical.",
+    ]
+    if not playable_ready:
+        qa_steps.append(
+            "REQUIRED BEFORE PLAYABILITY: Resolve every handoff in `manifest.json` (`handoffs`) in hg-engine / DSPRE "
+            "(e.g. configure non-zero walking/grass encounter bank) — do NOT declare wild encounters playable until resolved."
+        )
+    qa_steps.extend(
+        [
+            "Build isolated test ROM (do NOT overwrite baseline rom.nds or release).",
+            "In emulator: enter map fresh, walk/run across modified tiles (with & without follower), verify zero clipping/z-fighting, confirm wild encounters (once encounter handoff resolved), exit/re-enter map, and test native battery save + reload.",
+        ]
+    )
+
     replay = {
         "bundle_id": bundle_id,
+        "geometry_valid": geometry_valid,
+        "playable_ready": playable_ready,
         "emulator_qa_status": "PENDING_LOCAL_EMULATOR",
+        "unresolved_handoffs": state.get("handoffs", []),
         "affected_maps": state.get("affected_maps", []),
         "changed_tiles": preview["tile_diffs"],
-        "qa_checklist": [
-            "Apply bundle to isolated hg-engine filesys NARC (a/0/6/5) using `pdsms-cli apply-narc`.",
-            "Run `pdsms-cli verify-narc` to confirm only write_set members changed and all other 675 members are byte-identical.",
-            "Build isolated test ROM (do NOT overwrite baseline rom.nds or release).",
-            "In emulator: enter map fresh, walk/run across modified tiles (with & without follower), verify zero clipping/z-fighting, confirm wild encounters if tall grass, exit/re-enter map, and test native battery save + reload.",
-        ],
+        "qa_checklist": qa_steps,
     }
 
+    playability_banner = (
+        "`true`"
+        if playable_ready
+        else "`false` — **HANDOFF REQUIRED** (geometry/binary valid, NOT playable for wild encounters until hg-engine/DSPRE encounter table is configured)"
+    )
     readme = (
         f"# PDSMS-MCP Patch Bundle `{bundle_id}`\n\n"
         f"- **Title:** {state['title']}\n"
         f"- **Profile:** `{engine.world.profile.profile_id}`\n"
         f"- **Target:** `{target}`\n"
         f"- **Validation digest:** `{validation_digest}`\n"
+        f"- **Geometry valid:** `{geometry_valid}`\n"
+        f"- **Playable ready:** {playability_banner}\n"
         f"- **Modified members:** {len(member_entries)} (`{[e['member_id'] for e in member_entries]}`)\n"
         f"- **Build performed:** `false` (explicit build authorization required)\n\n"
         "## Apply to hg-engine (`$(FILESYS)/a/0/6/5`)\n\n"

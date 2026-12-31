@@ -143,6 +143,8 @@ class Java3dWorker:
         orig_bmd: bytes,
         edited_bmd: bytes,
         allowed_shape_index: int,
+        *,
+        btx_bytes: bytes | None = None,
     ) -> dict[str, Any]:
         with tempfile.TemporaryDirectory(prefix="pdsms_ver_") as td:
             td_p = Path(td)
@@ -150,4 +152,9 @@ class Java3dWorker:
             edit_p = td_p / "edit.nsbmd"
             orig_p.write_bytes(orig_bmd)
             edit_p.write_bytes(edited_bmd)
-            return self._run(["verify", str(orig_p), str(edit_p), str(allowed_shape_index)])
+            args = ["verify", str(orig_p), str(edit_p), str(allowed_shape_index)]
+            if btx_bytes is not None:
+                btx_p = td_p / "tileset.nsbtx"
+                btx_p.write_bytes(btx_bytes)
+                args.append(str(btx_p))
+            return self._run(args)

@@ -231,3 +231,157 @@ def test_t13_route46_rock_climb_badge_ruleset_regression(real_world: WorldIndex)
     # With Plain badge (pkHG-Re R7/R8 unlocks Rock Climb after Whitney): walkable tiles increase by the 5 Rock Climb tiles!
     r_with_plain = analyze_map_reachability(real_world, r46, badges=["zephyr", "hive", "plain"], ruleset="pkhg_re_r7_r8")
     assert r_with_plain.walkable_tile_count == r_no_plain.walkable_tile_count + 5
+
+
+def test_p01_cherrygrove_city_egrass_injection_handoff_and_narc_verify(
+    real_world: WorldIndex, tmp_path: Path
+) -> None:
+    """Lot 1 primary target: Cherrygrove City Chunk 5 (no native egrass, walk_rate=0 -> injection + explicit handoff)."""
+    jw = Java3dWorker()
+    engine = EditEngine(real_world, java_worker=jw)
+    cg = MapRef(header_id=67, matrix_id=0)
+
+    # Confirm Cherrygrove Chunk 5 has no native egrass and walk_rate == 0
+    info = real_world.inspect_map(cg)
+    assert info["encounters"]["walk_rate"] == 0
+    ch5_meta = next(c for c in info["chunks"] if c["chunk_ref"]["land_id"] == 5)
+    assert ch5_meta["is_shared"] is False
+    assert ch5_meta["nsbmd_summary"]["has_native_egrass"] is False
+
+    # find_placements must discover injectable candidates on Cherrygrove (excluding fenced-off isolated areas)
+    placements = real_world.find_placements(cg, intent="place_grass", footprint=(3, 2), max_candidates=5)
+    assert placements["candidates"]
+    assert all(c["grass_backend_mode"] == "inject_new_egrass_material_shape" for c in placements["candidates"])
+
+    # Chosen clean southwest lawn (3x2 = 6 tiles: x=546..548, z=405..406, off main roads/warps/NPCs/flowers)
+    region = {"kind": "rect", "x_min": 546, "z_min": 405, "x_max": 548, "z_max": 406}
+    tx = engine.begin_edit(base_revision=real_world.rom.sha256, title="P0.1 Cherrygrove 3x2 grass")
+
+    # 1. With preserve_existing_nonzero_bank -> MUST block with ENCOUNTER_BANK_INVALID (never fabricate table!)
+    with pytest.raises(PdsmsError) as ei:
+        engine.stage_ops(
+            tx_id=tx["tx_id"],
+            expected_tx_revision=0,
+            idempotency_key="cg-strict-fail",
+            operations=[
+                {
+                    "op": "place_grass",
+                    "map_ref": {"header_id": 67, "matrix_id": 0},
+                    "region": region,
+                    "encounter_policy": "preserve_existing_nonzero_bank",
+                }
+            ],
+        )
+    assert ei.value.code == ErrorCode.ENCOUNTER_BANK_INVALID
+    assert ei.value.details["handoff"]["handoff_type"] == "encounter_table_update"
+
+    # 2. With require_handoff -> stages real NSBMD material+shape+SBC injection + 0x0002 permissions + handoff!
+    staged = engine.stage_ops(
+        tx_id=tx["tx_id"],
+        expected_tx_revision=0,
+        idempotency_key="cg-grass-p01-v1",
+        operations=[
+            {
+                "op": "place_grass",
+                "map_ref": {"header_id": 67, "matrix_id": 0},
+                "region": region,
+                "encounter_policy": "require_handoff",
+            }
+        ],
+    )
+    assert staged["modified_chunks"] == [5]
+    diag = staged["diagnostics"][0]
+    assert diag["playable_without_handoff"] is False
+    assert diag["chunks"][0]["mesh_edit"]["mode"] == "inject_new_egrass_material_shape"
+    assert len(staged["handoffs"]) == 1
+
+    # 3. Validate: geometry_valid MUST be True, playable_ready MUST be False (explicit handoff distinction!)
+    rep = engine.validate_tx(tx_id=tx["tx_id"], expected_tx_revision=1)
+    assert rep.status == "valid"
+    assert rep.geometry_valid is True
+    assert rep.playable_ready is False
+    assert any(b.code == ErrorCode.ENCOUNTER_HANDOFF_REQUIRED.value for b in rep.playability_blockers)
+    assert rep.validation_digest is not None
+
+    diff = rep.member_diffs[0]
+    assert diff.member_id == 5
+    assert set(diff.preserved_sections) == {"extra", "buildings", "bdhc"}
+    assert diff.before_sections["permissions"] != diff.after_sections["permissions"]
+    assert diff.before_sections["nsbmd"] != diff.after_sections["nsbmd"]
+
+    mat_chk = rep.checks["material_textures_verified"]["5"]
+    assert mat_chk["missing_textures"] == [] and mat_chk["missing_palettes"] == []
+    assert mat_chk["after_materials"] == mat_chk["before_materials"] + 1
+    assert mat_chk["after_shapes"] == mat_chk["before_shapes"] + 1
+
+    if jw.available:
+        oracle = rep.checks["java_nds4j_oracle"]["5"]
+        assert oracle["ok"] is True
+        assert oracle["orig_verts"] == 1876 and oracle["edit_verts"] == 1880
+        assert oracle["vertex_count_exact"] is True
+        assert oracle["untouched_other_meshes"] == 20
+        assert oracle["unexpected_changed_meshes"] == 0
+        assert oracle["missing_textures"] == 0 and oracle["missing_palettes"] == 0
+        assert oracle["edited_material"] == "egrass"
+        assert oracle["edited_texture"] == "egrass"
+        assert oracle["edited_palette"] == "egrass_pl"
+
+    # 4. Export bundle + idempotent NARC apply/verify (675/675 other members untouched!)
+    bundle = export_patch_bundle(engine, tx_id=tx["tx_id"], validation_digest=rep.validation_digest)
+    base_narc = tmp_path / "base_a065.narc"
+    work_narc = tmp_path / "work_a065.narc"
+    raw_narc = real_world.rom.read_file("a/0/6/5")
+    base_narc.write_bytes(raw_narc)
+    work_narc.write_bytes(raw_narc)
+
+    a1 = apply_bundle_to_narc(bundle["bundle_dir"], work_narc)
+    assert a1["applied_members"] == [5] and a1["untouched_members_verified"] == 675
+    a2 = apply_bundle_to_narc(bundle["bundle_dir"], work_narc)
+    assert a2["idempotent_noop"] is True
+    ver = verify_narc_against_bundle(bundle["bundle_dir"], work_narc, baseline_narc_path=base_narc)
+    assert ver["ok"] is True and ver["unexpected_changes"] == []
+
+
+def test_p01_second_control_region_route46_chunk113_injection(real_world: WorldIndex) -> None:
+    """Lot 1 second control region: Route 46 Chunk 113 (Area 9, no native egrass, walk_rate=25 -> playable_ready=True)."""
+    jw = Java3dWorker()
+    engine = EditEngine(real_world, java_worker=jw)
+    r46 = MapRef(header_id=48, matrix_id=0)
+
+    # Restrict placement search to Chunk 113 (x=608..639, z=320..351) which has NO native egrass shape!
+    placements = real_world.find_placements(
+        r46, intent="place_grass", footprint=(3, 2), rect=(608, 320, 639, 351), max_candidates=3
+    )
+    assert placements["candidates"]
+    cand = placements["candidates"][0]
+    assert cand["chunk"]["land_id"] == 113
+    assert cand["grass_backend_mode"] == "inject_new_egrass_material_shape"
+
+    tx = engine.begin_edit(base_revision=real_world.rom.sha256, title="P0.1 control Route 46 Chunk 113")
+    engine.stage_ops(
+        tx_id=tx["tx_id"],
+        expected_tx_revision=0,
+        idempotency_key="r46-ch113-control-v1",
+        operations=[
+            {
+                "op": "place_grass",
+                "map_ref": {"header_id": 48, "matrix_id": 0},
+                "region": cand["region"],
+                "encounter_policy": "preserve_existing_nonzero_bank",
+            }
+        ],
+    )
+    rep = engine.validate_tx(tx_id=tx["tx_id"], expected_tx_revision=1)
+    assert rep.status == "valid"
+    assert rep.geometry_valid is True
+    assert rep.playable_ready is True
+    assert rep.playability_blockers == []
+    assert set(rep.member_diffs[0].preserved_sections) == {"extra", "buildings", "bdhc"}
+    if jw.available:
+        oracle = rep.checks["java_nds4j_oracle"]["113"]
+        assert oracle["ok"] is True
+        assert oracle["orig_verts"] == 2932 and oracle["edit_verts"] == 2936
+        assert oracle["untouched_other_meshes"] == 20
+        assert oracle["unexpected_changed_meshes"] == 0
+        assert oracle["missing_textures"] == 0 and oracle["missing_palettes"] == 0
+

@@ -1,4 +1,4 @@
-"""Crash-resumable transactional staging engine with optimistic concurrency & idempotency."""
+"""Crash-resumable transactional staging engine with atomic revision snapshots & concurrency safety."""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ import shutil
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from pydantic import TypeAdapter
 
@@ -52,7 +52,12 @@ def _canonical_hash(obj: Any) -> str:
 class EditEngine:
     """Persistent, crash-resumable transactional editor over a read-only WorldIndex.
 
-    Writes ONLY inside `<workspace_root>/transactions/<tx_id>/`. Never touches the source ROM.
+    - Writes ONLY inside `<workspace_root>/transactions/<tx_id>/`.
+    - Publishes staged chunks into immutable `revisions/r<rev>/` directories BEFORE atomically
+      replacing `state.json` (containing both the active revision pointer AND `idempotency_log`),
+      so readers/validators/exporters NEVER observe an intermediate or half-written revision.
+    - Serializes cross-transaction write-set conflict checks under a crash-safe `workspace_commit`
+      lock so simultaneous multi-worker edits on the same `land_id` deterministically conflict.
     """
 
     def __init__(
@@ -60,6 +65,7 @@ class EditEngine:
         world: WorldIndex,
         *,
         java_worker: Java3dWorker | None = None,
+        crash_hook: Callable[[str], None] | None = None,
     ) -> None:
         self.world = world
         self.ws = TransactionWorkspace(Path(world.workspace_root))
@@ -67,6 +73,11 @@ class EditEngine:
         self.java_worker = java_worker or Java3dWorker()
         self.validator = TransactionValidator(world, java_worker=self.java_worker)
         self.renderer = MapRenderer(world, java_worker=self.java_worker)
+        self._crash_hook = crash_hook
+
+    def _trigger_crash_hook(self, point: str) -> None:
+        if self._crash_hook is not None:
+            self._crash_hook(point)
 
     def _state_path(self, tx_id: str) -> Path:
         return self.ws.tx_dir(tx_id) / "state.json"
@@ -91,10 +102,12 @@ class EditEngine:
 
     def _load_staged_chunks(self, tx_id: str, state: dict[str, Any]) -> dict[int, bytes]:
         tx_dir = self.ws.tx_dir(tx_id)
+        rev_rel = state.get("active_revision_dir", "chunks")
+        chunks_dir = tx_dir / rev_rel
         out: dict[int, bytes] = {}
         for lid_str, meta in state.get("staged_members", {}).items():
             lid = int(lid_str)
-            p = tx_dir / "chunks" / f"land_{lid}.bin"
+            p = chunks_dir / f"land_{lid}.bin"
             if not p.is_file():
                 raise PdsmsError(ErrorCode.NOT_FOUND, f"Missing staged chunk file for land_id={lid}")
             raw = p.read_bytes()
@@ -111,7 +124,10 @@ class EditEngine:
             sp = p / "state.json"
             if not sp.is_file():
                 continue
-            other = json.loads(sp.read_text(encoding="utf-8"))
+            try:
+                other = json.loads(sp.read_text(encoding="utf-8"))
+            except Exception:
+                continue
             if other.get("status") != "open":
                 continue
             if other.get("base_rom_sha256") != self.world.rom.sha256:
@@ -139,7 +155,7 @@ class EditEngine:
             )
         tx_id = f"tx_{uuid.uuid4().hex[:12]}"
         tx_dir = self.ws.tx_dir(tx_id)
-        (tx_dir / "chunks").mkdir(parents=True, exist_ok=True)
+        (tx_dir / "revisions" / "r0").mkdir(parents=True, exist_ok=True)
         state: dict[str, Any] = {
             "tx_id": tx_id,
             "project_id": self.world.project_ref.project_id,
@@ -149,6 +165,7 @@ class EditEngine:
             "declared_scope": declared_scope or [],
             "status": "open",
             "revision": 0,
+            "active_revision_dir": "revisions/r0",
             "created_at": datetime.now(timezone.utc).isoformat(),
             "operations": [],
             "idempotency_log": {},
@@ -171,11 +188,7 @@ class EditEngine:
         self,
         ops: list[EditOperation],
     ) -> tuple[dict[int, bytes], dict[int, int], list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
-        """Deterministically execute all operations from clean base ROM (atomic: fails all on any error).
-
-        Returns:
-          (staged_chunks, edited_grass_shapes, per_op_diagnostics, affected_maps_dicts, handoffs)
-        """
+        """Deterministically execute all operations from clean base ROM (atomic: fails all on any error)."""
         staged_chunks: dict[int, bytes] = {}
         edited_grass_shapes: dict[int, int] = {}
         diagnostics: list[dict[str, Any]] = []
@@ -221,7 +234,8 @@ class EditEngine:
                         raise PdsmsError(
                             ErrorCode.ENCOUNTER_BANK_INVALID,
                             f"Map {hdr.name} (header {hdr.header_id}) has no active walking encounter bank "
-                            f"(bank={hdr.wild_encounter_bank}).",
+                            f"(bank={hdr.wild_encounter_bank}). Use encounter_policy='require_handoff' to stage "
+                            "geometry with an explicit hg-engine/DSPRE encounter handoff.",
                             details={"handoff": handoff},
                         )
                     handoffs.append(handoff)
@@ -292,12 +306,29 @@ class EditEngine:
                         )
                     ground_y = next(iter(heights))
 
-                    # 1. Surgical native NSBMD edit FIRST (blocks with MODEL_BACKEND_UNVERIFIED if unsupported!)
-                    new_bmd, mesh_info = append_grass_quads_to_nsbmd(
-                        chunk.nsbmd_raw,
-                        local_cells=local_list,
-                        ground_height_model=ground_y,
-                    )
+                    # 1. Surgical native NSBMD edit FIRST:
+                    #    - If chunk already has an `egrass` shape -> append quads directly.
+                    #    - Otherwise verify AreaData map_tileset BTX0 contains `egrass` + `egrass_pl`
+                    #      and inject donor `egrass` material + shape + Patricia ResDicts + SBC!
+                    doc_before = NsbmdDocument.from_bytes(chunk.nsbmd_raw)
+                    donor_source = "existing_chunk_shape"
+                    if doc_before.find_grass_shape() is not None:
+                        new_bmd, mesh_info = append_grass_quads_to_nsbmd(
+                            chunk.nsbmd_raw,
+                            local_cells=local_list,
+                            ground_height_model=ground_y,
+                        )
+                    else:
+                        donor_mat_data, donor_source = self.world.find_donor_egrass_mat_data(
+                            hdr.area_data_bank
+                        )
+                        new_bmd, mesh_info = append_grass_quads_to_nsbmd(
+                            chunk.nsbmd_raw,
+                            local_cells=local_list,
+                            ground_height_model=ground_y,
+                            allow_material_injection=True,
+                            donor_mat_data=donor_mat_data,
+                        )
                     chunk.set_nsbmd(new_bmd)
                     edited_grass_shapes[lid] = int(mesh_info["shape_index"])
 
@@ -321,6 +352,7 @@ class EditEngine:
                         {
                             "land_id": lid,
                             "ground_height_model": ground_y,
+                            "donor_source": donor_source,
                             "mesh_edit": mesh_info,
                             "tiles_changed": len(tile_changes),
                         }
@@ -334,6 +366,7 @@ class EditEngine:
                         "chunks": chunk_reports,
                         "encounter_bank": hdr.wild_encounter_bank,
                         "encounter_walk_rate": enc.walk_rate if enc else 0,
+                        "playable_without_handoff": bool(enc and enc.walk_rate > 0),
                     }
                 )
 
@@ -419,7 +452,6 @@ class EditEngine:
                 if lid == 0xFFFF:
                     raise PdsmsError(ErrorCode.OUT_OF_BOUNDS, f"Tile ({op.world_x},{op.world_z}) out of bounds")
                 check_shared(lid, op.scope)
-                # Prevent placing prop on a warp tile
                 if any(w.x == op.world_x and w.z == op.world_z for w in ev.warp_events):
                     raise PdsmsError(
                         ErrorCode.FOOTPRINT_OCCUPIED,
@@ -465,14 +497,13 @@ class EditEngine:
                         "land_id": lid,
                         "prop_stable_id": new_stable_id,
                         "model_id": op.model_id,
-                        "position_model": rec.position_model,
-                        "quantization_error_model": q_err,
+                        "position_model": list(rec.position_model),
+                        "quantization_error_model": list(q_err),
                         "selected_surface_id": sel.plate_id,
                     }
                 )
 
             elif isinstance(op, (MovePropOp, RemovePropOp, ReplacePropOp)):
-                # Resolve prop across map's chunks
                 found: tuple[int, int, int, int, BuildingRecord] | None = None
                 for mx, mz, lid in mat.cells_for_header(hdr.header_id):
                     chunk = get_working_chunk(lid)
@@ -582,7 +613,7 @@ class EditEngine:
                             "status": "staged",
                             "from_land_id": lid,
                             "to_land_id": dest_lid,
-                            "quantization_error_model": q_err,
+                            "quantization_error_model": list(q_err),
                         }
                     )
 
@@ -594,27 +625,33 @@ class EditEngine:
             handoffs,
         )
 
-    def _persist_replay_result(
+    def _publish_revision_atomic(
         self,
         tx_id: str,
         state: dict[str, Any],
+        new_revision: int,
         staged_chunks: dict[int, bytes],
         edited_grass_shapes: dict[int, int],
         affected_maps: list[dict[str, Any]],
         handoffs: list[dict[str, Any]],
+        *,
+        idempotency_entry: tuple[str, str, dict[str, Any]] | None = None,
     ) -> None:
+        """Write an immutable revision snapshot directory FIRST, then commit state.json atomically.
+
+        Readers observing `state.json` ALWAYS see a complete, hash-consistent revision directory
+        (never an intermediate or partially cleaned `chunks/` directory).
+        """
         tx_dir = self.ws.tx_dir(tx_id)
-        chunks_dir = tx_dir / "chunks"
-        chunks_dir.mkdir(parents=True, exist_ok=True)
-        # Clean stale chunk files no longer modified (e.g. after undo)
-        for existing in chunks_dir.glob("land_*.bin"):
-            existing.unlink()
+        rev_rel = f"revisions/r{new_revision}_{uuid.uuid4().hex[:6]}"
+        rev_dir = tx_dir / rev_rel
+        rev_dir.mkdir(parents=True, exist_ok=True)
 
         staged_meta: dict[str, Any] = {}
         for lid, raw in sorted(staged_chunks.items()):
             before = self.world.get_chunk(lid)
             after = LandChunk.from_bytes(lid, raw)
-            atomic_write_bytes(chunks_dir / f"land_{lid}.bin", raw)
+            atomic_write_bytes(rev_dir / f"land_{lid}.bin", raw)
             staged_meta[str(lid)] = {
                 "archive": self.world.profile.land_data_narc,
                 "member_id": lid,
@@ -624,13 +661,33 @@ class EditEngine:
                 "after_sections": after.section_hashes(),
             }
 
+        self._trigger_crash_hook("before_state_commit")
+
+        prev_rev_rel = state.get("active_revision_dir")
+        state["revision"] = new_revision
+        state["active_revision_dir"] = rev_rel
         state["staged_members"] = staged_meta
         state["edited_grass_shapes"] = {str(k): v for k, v in edited_grass_shapes.items()}
         state["affected_maps"] = affected_maps
         state["handoffs"] = handoffs
-        # Any mutation invalidates prior validation digest!
         state["last_validation"] = None
+        if idempotency_entry is not None:
+            ikey, phash, result_obj = idempotency_entry
+            state["idempotency_log"][ikey] = {
+                "payload_hash": phash,
+                "result": result_obj,
+            }
+
+        # Single atomic state.json commit publishes revision + chunks pointer + idempotency_log together!
         self._save_state(tx_id, state)
+
+        self._trigger_crash_hook("after_state_commit")
+
+        # Best-effort garbage collection of superseded revision snapshots AFTER commit
+        if prev_rev_rel and prev_rev_rel != rev_rel and prev_rev_rel.startswith("revisions/"):
+            old_dir = tx_dir / prev_rev_rel
+            if old_dir.is_dir():
+                shutil.rmtree(old_dir, ignore_errors=True)
 
     def stage_ops(
         self,
@@ -644,7 +701,7 @@ class EditEngine:
             state = self._load_state(tx_id)
             payload_hash = _canonical_hash(operations)
 
-            # Idempotency check BEFORE revision check so safe retries return identical result
+            # Idempotency check BEFORE revision check so crash-retries return identical result
             idem_entry = state.get("idempotency_log", {}).get(idempotency_key)
             if idem_entry is not None:
                 if idem_entry["payload_hash"] != payload_hash:
@@ -664,43 +721,47 @@ class EditEngine:
             existing_ops = _OP_LIST_ADAPTER.validate_python([o["payload"] for o in state["operations"]])
             combined_ops = existing_ops + parsed_new
 
-            # Atomic replay — any failure leaves prior staged state completely untouched!
             staged_chunks, grass_shapes, diags, affected_maps, handoffs = self._replay_operations(
                 combined_ops
             )
-            self._check_cross_tx_conflicts(tx_id, set(staged_chunks.keys()))
 
-            new_rev = state["revision"] + 1
-            for op_obj in parsed_new:
-                state["operations"].append(
+            # Serialize cross-transaction land_id conflict check + atomic commit under workspace_commit lock
+            with self.ws.acquire_lock("workspace_commit", wait_timeout_sec=5.0):
+                self._check_cross_tx_conflicts(tx_id, set(staged_chunks.keys()))
+
+                new_rev = state["revision"] + 1
+                new_op_entries = [
                     {
                         "operation_id": f"op_{uuid.uuid4().hex[:10]}",
                         "revision_added": new_rev,
                         "payload": op_obj.model_dump(),
                     }
-                )
-            state["revision"] = new_rev
-            self._persist_replay_result(
-                tx_id, state, staged_chunks, grass_shapes, affected_maps, handoffs
-            )
+                    for op_obj in parsed_new
+                ]
+                state["operations"].extend(new_op_entries)
 
-            result = {
-                "tx_id": tx_id,
-                "revision": new_rev,
-                "staged_operation_count": len(parsed_new),
-                "total_operations": len(state["operations"]),
-                "operation_ids": [o["operation_id"] for o in state["operations"][-len(parsed_new) :]],
-                "diagnostics": diags[-len(parsed_new) :],
-                "modified_chunks": sorted(staged_chunks.keys()),
-                "handoffs": handoffs,
-                "validation_required": True,
-            }
-            state["idempotency_log"][idempotency_key] = {
-                "payload_hash": payload_hash,
-                "result": result,
-            }
-            self._save_state(tx_id, state)
-            return result
+                result = {
+                    "tx_id": tx_id,
+                    "revision": new_rev,
+                    "staged_operation_count": len(parsed_new),
+                    "total_operations": len(state["operations"]),
+                    "operation_ids": [o["operation_id"] for o in new_op_entries],
+                    "diagnostics": diags[-len(parsed_new) :],
+                    "modified_chunks": sorted(staged_chunks.keys()),
+                    "handoffs": handoffs,
+                    "validation_required": True,
+                }
+                self._publish_revision_atomic(
+                    tx_id,
+                    state,
+                    new_rev,
+                    staged_chunks,
+                    grass_shapes,
+                    affected_maps,
+                    handoffs,
+                    idempotency_entry=(idempotency_key, payload_hash, result),
+                )
+                return result
 
     def undo(
         self,
@@ -733,13 +794,20 @@ class EditEngine:
             staged_chunks, grass_shapes, _diags, affected_maps, handoffs = self._replay_operations(
                 remaining
             )
-            state["revision"] += 1
-            self._persist_replay_result(
-                tx_id, state, staged_chunks, grass_shapes, affected_maps, handoffs
-            )
+            new_rev = state["revision"] + 1
+            with self.ws.acquire_lock("workspace_commit", wait_timeout_sec=5.0):
+                self._publish_revision_atomic(
+                    tx_id,
+                    state,
+                    new_rev,
+                    staged_chunks,
+                    grass_shapes,
+                    affected_maps,
+                    handoffs,
+                )
             return {
                 "tx_id": tx_id,
-                "revision": state["revision"],
+                "revision": new_rev,
                 "undone_operation_id": removed["operation_id"],
                 "remaining_operations": len(state["operations"]),
                 "modified_chunks": sorted(staged_chunks.keys()),
@@ -748,18 +816,20 @@ class EditEngine:
 
     def abort_edit(self, *, tx_id: str, expected_tx_revision: int) -> dict[str, Any]:
         with self.ws.acquire_lock(f"tx_{tx_id}"):
-            state = self._load_state(tx_id)
-            if state["revision"] != expected_tx_revision:
-                raise PdsmsError(
-                    ErrorCode.TX_CONFLICT,
-                    f"Revision mismatch for {tx_id}: expected {expected_tx_revision}, current {state['revision']}",
-                )
-            state["status"] = "aborted"
-            self._save_state(tx_id, state)
-            chunks_dir = self.ws.tx_dir(tx_id) / "chunks"
-            if chunks_dir.exists():
-                shutil.rmtree(chunks_dir)
-            return {"tx_id": tx_id, "status": "aborted", "original_rom_intact": True}
+            with self.ws.acquire_lock("workspace_commit", wait_timeout_sec=5.0):
+                state = self._load_state(tx_id)
+                if state["revision"] != expected_tx_revision:
+                    raise PdsmsError(
+                        ErrorCode.TX_CONFLICT,
+                        f"Revision mismatch for {tx_id}: expected {expected_tx_revision}, current {state['revision']}",
+                    )
+                state["status"] = "aborted"
+                self._save_state(tx_id, state)
+                for sub in ("chunks", "revisions"):
+                    d = self.ws.tx_dir(tx_id) / sub
+                    if d.exists():
+                        shutil.rmtree(d, ignore_errors=True)
+                return {"tx_id": tx_id, "status": "aborted", "original_rom_intact": True}
 
     def get_staged_overrides(self, tx_id: str) -> dict[int, bytes]:
         state = self._load_state(tx_id)
@@ -897,6 +967,7 @@ class EditEngine:
                 staged_chunks=staged,
                 affected_maps=maps,
                 edited_grass_shapes=grass_shapes,
+                handoffs=state.get("handoffs", []),
                 badge_profiles=badge_profiles,
             )
             state["last_validation"] = report.model_dump()

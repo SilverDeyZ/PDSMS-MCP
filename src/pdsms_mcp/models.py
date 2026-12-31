@@ -22,6 +22,7 @@ class ErrorCode(str, Enum):
     FOOTPRINT_OCCUPIED = "FOOTPRINT_OCCUPIED"
     SURFACE_AMBIGUOUS = "SURFACE_AMBIGUOUS"
     ENCOUNTER_BANK_INVALID = "ENCOUNTER_BANK_INVALID"
+    ENCOUNTER_HANDOFF_REQUIRED = "ENCOUNTER_HANDOFF_REQUIRED"
     GEOMETRY_PERM_MISMATCH = "GEOMETRY_PERM_MISMATCH"
     TEXTURE_MISSING = "TEXTURE_MISSING"
     ASSET_INCOMPATIBLE = "ASSET_INCOMPATIBLE"
@@ -191,7 +192,11 @@ class ValidationReport(StrictModel):
     tx_id: str
     revision: int
     status: Literal["valid", "blocked"]
+    geometry_valid: bool = True
+    playable_ready: bool = True
     blockers: list[ValidationIssue] = Field(default_factory=list)
+    playability_blockers: list[ValidationIssue] = Field(default_factory=list)
+    unresolved_handoffs: list[dict[str, Any]] = Field(default_factory=list)
     warnings: list[ValidationIssue] = Field(default_factory=list)
     checks: dict[str, Any] = Field(default_factory=dict)
     member_diffs: list[MemberDiff] = Field(default_factory=list)

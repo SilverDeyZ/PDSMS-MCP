@@ -107,10 +107,11 @@ class AssetCatalog:
         results: list[dict[str, Any]] = []
         q = query.strip().lower()
 
-        # Native grass motif discovery on map's chunks
+        # Native grass motif discovery on map's chunks (existing shape OR injectable via AreaData BTX0)
         if kind in ("all", "grass_motif"):
             mat = self.world.get_matrix(hdr.matrix_id)
             map_tex = self.world.get_map_textures(area.map_tileset)
+            found_native_grass = False
             for _mx, _mz, lid in mat.cells_for_header(hdr.header_id):
                 chunk = self.world.get_chunk(lid)
                 if chunk.read_only:
@@ -118,6 +119,7 @@ class AssetCatalog:
                 doc = NsbmdDocument.from_bytes(chunk.nsbmd_raw)
                 gshp = doc.find_grass_shape()
                 if gshp is not None:
+                    found_native_grass = True
                     gmat = doc.materials[gshp.material_index] if gshp.material_index is not None else None
                     tname = gmat.texture_name if gmat else "egrass"
                     pname = gmat.palette_name if gmat else "egrass_pl"
@@ -142,6 +144,28 @@ class AssetCatalog:
                     if not q or q in aref.model_name.lower() or q in "grass egrass":
                         if not only_compatible or aref.compatible:
                             results.append(aref.model_dump())
+            if not found_native_grass:
+                inj_reasons: list[str] = []
+                if "egrass" not in map_tex.texture_set:
+                    inj_reasons.append("TEXTURE_MISSING: egrass")
+                if "egrass_pl" not in map_tex.palette_set:
+                    inj_reasons.append("PALETTE_MISSING: egrass_pl")
+                inj_ref = AssetRef(
+                    kind="grass_motif",
+                    id=f"egrass_inject_area_{area.area_id}",
+                    archive=self.world.profile.map_textures_narc,
+                    member_sha256=self.world.map_tex_narc.member_sha256(area.map_tileset),
+                    namespace=f"area_{area.area_id}_mapts_{area.map_tileset}",
+                    model_name="egrass:inject_donor_material_shape",
+                    texture_names=["egrass"],
+                    palette_names=["egrass_pl"],
+                    compatible=len(inj_reasons) == 0,
+                    incompatibility_reasons=inj_reasons,
+                    estimated_footprint_tiles=(1, 1),
+                )
+                if not q or q in inj_ref.model_name.lower() or q in "grass egrass":
+                    if not only_compatible or inj_ref.compatible:
+                        results.append(inj_ref.model_dump())
 
         # Area building models
         if kind in ("all", "exterior_building", "interior_building"):

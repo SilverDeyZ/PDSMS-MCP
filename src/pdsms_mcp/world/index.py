@@ -550,6 +550,46 @@ class WorldIndex:
             warnings=warnings,
         )
 
+    def find_donor_egrass_mat_data(self, area_id: int) -> tuple[bytes, str]:
+        """Locate a verified donor `egrass` ResMatData from a chunk in area_id, or canonical fallback.
+
+        Always verifies that the area's map_tileset BTX0 contains both `egrass` texture and `egrass_pl` palette.
+        """
+        from pdsms_mcp.hgss.nsbmd import CANONICAL_HGSS_EGRASS_MAT_DATA
+
+        area = self.areas.get(area_id)
+        if area is None:
+            raise PdsmsError(ErrorCode.ASSET_INCOMPATIBLE, f"AreaData {area_id} not found")
+        mtex = self.get_map_textures(area.map_tileset)
+        missing = []
+        if "egrass" not in mtex.texture_set:
+            missing.append("texture:egrass")
+        if "egrass_pl" not in mtex.palette_set:
+            missing.append("palette:egrass_pl")
+        if missing:
+            raise PdsmsError(
+                ErrorCode.TEXTURE_MISSING,
+                f"Area {area_id} map_tileset {area.map_tileset} lacks required egrass resources: {missing}",
+                details={"area_id": area_id, "map_tileset": area.map_tileset, "missing": missing},
+            )
+
+        # Prefer extracting verbatim ResMatData from another chunk sharing this exact AreaData
+        for hid, hdr in self.headers.items():
+            if hdr.area_data_bank != area_id:
+                continue
+            mat = self.matrices.get(hdr.matrix_id)
+            if mat is None:
+                continue
+            for _mx, _mz, lid in mat.cells_for_header(hid):
+                chunk = self.get_chunk(lid)
+                if chunk.read_only:
+                    continue
+                doc = NsbmdDocument.from_bytes(chunk.nsbmd_raw)
+                raw_mat = doc.extract_material_raw_data("egrass")
+                if raw_mat is not None:
+                    return raw_mat, f"donor_chunk_{lid}_area_{area_id}"
+        return CANONICAL_HGSS_EGRASS_MAT_DATA, f"canonical_hgss_egrass_verified_area_{area_id}"
+
     def find_placements(
         self,
         map_ref: MapRef,
@@ -560,16 +600,85 @@ class WorldIndex:
         max_candidates: int = 5,
         overrides: dict[int, bytes] | None = None,
     ) -> dict[str, Any]:
-        """Rank valid flat, unoccupied, non-blocking placements for grass or prop intents."""
+        """Rank valid flat, unoccupied, reachable, non-blocking placements for grass or prop intents."""
+        from collections import deque
+
         hdr = self.get_header(map_ref.header_id)
         mat = self.get_matrix(hdr.matrix_id)
         cells = mat.cells_for_header(hdr.header_id)
+        area = self.areas.get(hdr.area_data_bank)
         fw, fh = footprint
         if fw < 1 or fh < 1:
             raise PdsmsError(ErrorCode.INVALID_OPERATION, "Footprint width/height must be >= 1")
 
-        # Collect occupied tiles from events
+        # Check whether area map_tileset supports egrass injection
+        area_has_egrass_tex = False
+        if area is not None:
+            try:
+                mtex = self.get_map_textures(area.map_tileset)
+                area_has_egrass_tex = ("egrass" in mtex.texture_set) and ("egrass_pl" in mtex.palette_set)
+            except PdsmsError:
+                area_has_egrass_tex = False
+
+        # Compute legitimately accessible walkable components (largest component + any component with
+        # a warp, NPC, or perimeter exit — excludes decorative fenced-off pockets like Cherrygrove NE yard!)
         ev = self.get_events(hdr.events_bank)
+        anchor_tiles: set[tuple[int, int]] = set()
+        for w in ev.warp_events:
+            anchor_tiles.add((w.x, w.z))
+        for o in ev.object_events:
+            anchor_tiles.add((o.x, o.z))
+
+        min_wx = min(mx for mx, _, _ in cells) * 32 if cells else 0
+        max_wx = (max(mx for mx, _, _ in cells) + 1) * 32 - 1 if cells else -1
+        min_wz = min(mz for _, mz, _ in cells) * 32 if cells else 0
+        max_wz = (max(mz for _, mz, _ in cells) + 1) * 32 - 1 if cells else -1
+
+        walkable_map: set[tuple[int, int]] = set()
+        for mx, mz, lid in cells:
+            chunk = self.get_chunk(lid, overrides=overrides)
+            if chunk.read_only:
+                continue
+            grid = chunk.parse_permissions()
+            for lz in range(32):
+                for lx in range(32):
+                    dec = decode_permission_word(grid.get(lx, lz))
+                    if not dec.solid and not dec.surfable:
+                        walkable_map.add((mx * 32 + lx, mz * 32 + lz))
+
+        all_components: list[set[tuple[int, int]]] = []
+        visited_all: set[tuple[int, int]] = set()
+        for pt in walkable_map:
+            if pt in visited_all:
+                continue
+            comp: set[tuple[int, int]] = set()
+            q = deque([pt])
+            visited_all.add(pt)
+            while q:
+                cx, cz = q.popleft()
+                comp.add((cx, cz))
+                for dx, dz in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+                    nb = (cx + dx, cz + dz)
+                    if nb in walkable_map and nb not in visited_all:
+                        visited_all.add(nb)
+                        q.append(nb)
+            all_components.append(comp)
+
+        all_components.sort(key=len, reverse=True)
+        main_component: set[tuple[int, int]] = set()
+        for idx_c, comp in enumerate(all_components):
+            touches_exit = any(
+                x in (min_wx, max_wx) or z in (min_wz, max_wz) for x, z in comp
+            )
+            has_anchor = any(
+                (ax + dx, az + dz) in comp
+                for ax, az in anchor_tiles
+                for dx, dz in ((0, 0), (1, 0), (-1, 0), (0, 1), (0, -1))
+            )
+            if idx_c == 0 or touches_exit or has_anchor:
+                main_component |= comp
+
+        # Collect occupied tiles from events
         blocked_event_tiles: set[tuple[int, int]] = set()
         for w in ev.warp_events:
             blocked_event_tiles.add((w.x, w.z))
@@ -596,17 +705,21 @@ class WorldIndex:
             if len(self.land_references.get(lid, [])) > 1:
                 reject("shared_chunk")
                 continue
+            grass_mode = "n/a"
             if intent == "place_grass":
                 bmd_doc = NsbmdDocument.from_bytes(chunk.nsbmd_raw)
-                if bmd_doc.find_grass_shape() is None:
-                    reject("no_native_egrass_shape")
+                if bmd_doc.find_grass_shape() is not None:
+                    grass_mode = "append_existing_egrass"
+                elif area_has_egrass_tex and bmd_doc.n_nodes == 1:
+                    grass_mode = "inject_new_egrass_material_shape"
+                else:
+                    reject("no_native_egrass_shape_or_texture")
                     continue
             grid = chunk.parse_permissions()
             bdhc = self.get_bdhc(lid, overrides=overrides)
             alt = mat.get_altitude(mx, mz)
             prop_tiles = {bld.local_tile_approx for bld in chunk.parse_buildings()}
 
-            # Stay 1 tile inside chunk edges by default to avoid dangerous boundaries
             for lz0 in range(1, 32 - fh):
                 for lx0 in range(1, 32 - fw):
                     wx0, wz0 = mx * 32 + lx0, mz * 32 + lz0
@@ -619,10 +732,14 @@ class WorldIndex:
                     ok = True
                     heights: set[float] = set()
                     reason: str | None = None
+                    meadow_bonus = 0
                     for dz in range(fh):
                         for dx in range(fw):
                             lx, lz = lx0 + dx, lz0 + dz
                             wx, wz = wx0 + dx, wz0 + dz
+                            if main_component and (wx, wz) not in main_component:
+                                ok, reason = False, "unreachable_isolated_area"
+                                break
                             if (wx, wz) in blocked_event_tiles:
                                 ok, reason = False, "event_or_npc_range"
                                 break
@@ -634,6 +751,8 @@ class WorldIndex:
                             if dec.solid or dec.surfable or dec.behavior_byte not in (0x00,):
                                 ok, reason = False, f"non_walkable_ground:{dec.behavior_name}"
                                 break
+                            if word == 0x0400:
+                                meadow_bonus += 2
                             sc = bdhc.query_candidates(lx, lz, matrix_altitude_tiles=alt)
                             if len(sc) != 1:
                                 ok, reason = False, "ambiguous_or_missing_bdhc"
@@ -651,7 +770,6 @@ class WorldIndex:
                         reject("uneven_elevation")
                         continue
 
-                    # Check walkable margin around patch so we preserve a safe path around it
                     border_walkable = 0
                     for dz in range(-1, fh + 1):
                         for dx in range(-1, fw + 1):
@@ -663,7 +781,7 @@ class WorldIndex:
                                 if not bdec.solid and not bdec.surfable:
                                     border_walkable += 1
 
-                    score = border_walkable
+                    score = border_walkable + meadow_bonus
                     candidates.append(
                         {
                             "score": score,
@@ -683,6 +801,7 @@ class WorldIndex:
                             "chunk": {"mx": mx, "mz": mz, "land_id": lid},
                             "height_model": next(iter(heights)),
                             "walkable_border_tiles": border_walkable,
+                            "grass_backend_mode": grass_mode,
                         }
                     )
 
