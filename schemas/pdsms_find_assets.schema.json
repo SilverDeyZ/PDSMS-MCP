@@ -1,0 +1,93 @@
+{
+  "$defs": {
+    "MapRef": {
+      "additionalProperties": false,
+      "properties": {
+        "header_id": {
+          "minimum": 0,
+          "title": "Header Id",
+          "type": "integer"
+        },
+        "matrix_id": {
+          "minimum": 0,
+          "title": "Matrix Id",
+          "type": "integer"
+        },
+        "name": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Name"
+        }
+      },
+      "required": [
+        "header_id",
+        "matrix_id"
+      ],
+      "title": "MapRef",
+      "type": "object"
+    }
+  },
+  "additionalProperties": false,
+  "properties": {
+    "cursor": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Cursor"
+    },
+    "kind": {
+      "default": "all",
+      "enum": [
+        "all",
+        "exterior_building",
+        "interior_building",
+        "grass_motif"
+      ],
+      "title": "Kind",
+      "type": "string"
+    },
+    "limit": {
+      "default": 25,
+      "maximum": 100,
+      "minimum": 1,
+      "title": "Limit",
+      "type": "integer"
+    },
+    "map_ref": {
+      "$ref": "#/$defs/MapRef"
+    },
+    "only_compatible": {
+      "default": true,
+      "title": "Only Compatible",
+      "type": "boolean"
+    },
+    "project_id": {
+      "title": "Project Id",
+      "type": "string"
+    },
+    "query": {
+      "default": "",
+      "title": "Query",
+      "type": "string"
+    }
+  },
+  "required": [
+    "project_id",
+    "map_ref"
+  ],
+  "title": "FindAssetsInput",
+  "type": "object"
+}

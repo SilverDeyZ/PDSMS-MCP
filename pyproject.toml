@@ -1,0 +1,35 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pdsms-mcp"
+version = "0.1.0"
+description = "Headless transactional HGSS map editor & MCP server (Native Edit + PDSMS authoring) for pkHG-Re / HeartGold"
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.11"
+dependencies = [
+    "pydantic>=2.6,<3.0",
+    "pillow>=10.0",
+]
+
+[project.optional-dependencies]
+mcp-sdk = [
+    "mcp>=1.2,<2.0",
+]
+dev = [
+    "pytest>=8.0",
+    "hypothesis>=6.100",
+]
+
+[project.scripts]
+pdsms-mcp = "pdsms_mcp.server:main"
+pdsms-cli = "pdsms_mcp.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]

@@ -1,0 +1,33 @@
+{
+  "additionalProperties": false,
+  "properties": {
+    "project_id": {
+      "title": "Project Id",
+      "type": "string"
+    },
+    "target": {
+      "default": "hg_engine",
+      "enum": [
+        "hg_engine",
+        "dspre_isolated"
+      ],
+      "title": "Target",
+      "type": "string"
+    },
+    "tx_id": {
+      "title": "Tx Id",
+      "type": "string"
+    },
+    "validation_digest": {
+      "title": "Validation Digest",
+      "type": "string"
+    }
+  },
+  "required": [
+    "project_id",
+    "tx_id",
+    "validation_digest"
+  ],
+  "title": "ExportPatchInput",
+  "type": "object"
+}

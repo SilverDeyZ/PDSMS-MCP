@@ -1,0 +1,684 @@
+{
+  "$defs": {
+    "CellsRegion": {
+      "additionalProperties": false,
+      "properties": {
+        "cells": {
+          "items": {
+            "maxItems": 2,
+            "minItems": 2,
+            "prefixItems": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "integer"
+              }
+            ],
+            "type": "array"
+          },
+          "minItems": 1,
+          "title": "Cells",
+          "type": "array"
+        },
+        "kind": {
+          "const": "cells",
+          "default": "cells",
+          "title": "Kind",
+          "type": "string"
+        }
+      },
+      "required": [
+        "cells"
+      ],
+      "title": "CellsRegion",
+      "type": "object"
+    },
+    "GrassConstraints": {
+      "additionalProperties": false,
+      "properties": {
+        "keep_npcs": {
+          "default": true,
+          "title": "Keep Npcs",
+          "type": "boolean"
+        },
+        "keep_path_connections": {
+          "default": true,
+          "title": "Keep Path Connections",
+          "type": "boolean"
+        },
+        "keep_warps": {
+          "default": true,
+          "title": "Keep Warps",
+          "type": "boolean"
+        },
+        "scope": {
+          "default": "unshared_chunk_only",
+          "enum": [
+            "unshared_chunk_only",
+            "all_references"
+          ],
+          "title": "Scope",
+          "type": "string"
+        }
+      },
+      "title": "GrassConstraints",
+      "type": "object"
+    },
+    "MapRef": {
+      "additionalProperties": false,
+      "properties": {
+        "header_id": {
+          "minimum": 0,
+          "title": "Header Id",
+          "type": "integer"
+        },
+        "matrix_id": {
+          "minimum": 0,
+          "title": "Matrix Id",
+          "type": "integer"
+        },
+        "name": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Name"
+        }
+      },
+      "required": [
+        "header_id",
+        "matrix_id"
+      ],
+      "title": "MapRef",
+      "type": "object"
+    },
+    "MovePropOp": {
+      "additionalProperties": false,
+      "properties": {
+        "dest_world_x": {
+          "minimum": 0,
+          "title": "Dest World X",
+          "type": "integer"
+        },
+        "dest_world_z": {
+          "minimum": 0,
+          "title": "Dest World Z",
+          "type": "integer"
+        },
+        "footprint_policy": {
+          "default": "solid_obstacle",
+          "enum": [
+            "solid_obstacle",
+            "decorative_keep_perm"
+          ],
+          "title": "Footprint Policy",
+          "type": "string"
+        },
+        "map_ref": {
+          "$ref": "#/$defs/MapRef"
+        },
+        "op": {
+          "const": "move_prop",
+          "default": "move_prop",
+          "title": "Op",
+          "type": "string"
+        },
+        "prop_stable_id": {
+          "title": "Prop Stable Id",
+          "type": "string"
+        },
+        "restore_old_footprint_word": {
+          "anyOf": [
+            {
+              "maximum": 65535,
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Restore Old Footprint Word"
+        },
+        "scope": {
+          "default": "unshared_chunk_only",
+          "enum": [
+            "unshared_chunk_only",
+            "all_references"
+          ],
+          "title": "Scope",
+          "type": "string"
+        },
+        "surface_id": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Surface Id"
+        }
+      },
+      "required": [
+        "map_ref",
+        "prop_stable_id",
+        "dest_world_x",
+        "dest_world_z"
+      ],
+      "title": "MovePropOp",
+      "type": "object"
+    },
+    "PaintBehaviorOp": {
+      "additionalProperties": false,
+      "properties": {
+        "allow_visual_mismatch": {
+          "default": false,
+          "title": "Allow Visual Mismatch",
+          "type": "boolean"
+        },
+        "expected_old_word": {
+          "anyOf": [
+            {
+              "maximum": 65535,
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Expected Old Word"
+        },
+        "map_ref": {
+          "$ref": "#/$defs/MapRef"
+        },
+        "op": {
+          "const": "paint_behavior",
+          "default": "paint_behavior",
+          "title": "Op",
+          "type": "string"
+        },
+        "region": {
+          "discriminator": {
+            "mapping": {
+              "cells": "#/$defs/CellsRegion",
+              "rect": "#/$defs/RectRegion"
+            },
+            "propertyName": "kind"
+          },
+          "oneOf": [
+            {
+              "$ref": "#/$defs/RectRegion"
+            },
+            {
+              "$ref": "#/$defs/CellsRegion"
+            }
+          ],
+          "title": "Region"
+        },
+        "scope": {
+          "default": "unshared_chunk_only",
+          "enum": [
+            "unshared_chunk_only",
+            "all_references"
+          ],
+          "title": "Scope",
+          "type": "string"
+        },
+        "semantic_behavior": {
+          "title": "Semantic Behavior",
+          "type": "string"
+        }
+      },
+      "required": [
+        "map_ref",
+        "region",
+        "semantic_behavior"
+      ],
+      "title": "PaintBehaviorOp",
+      "type": "object"
+    },
+    "PlaceGrassOp": {
+      "additionalProperties": false,
+      "properties": {
+        "constraints": {
+          "$ref": "#/$defs/GrassConstraints"
+        },
+        "donor_asset": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Donor Asset"
+        },
+        "elevation_policy": {
+          "const": "preserve_existing_flat_surface",
+          "default": "preserve_existing_flat_surface",
+          "title": "Elevation Policy",
+          "type": "string"
+        },
+        "encounter_policy": {
+          "default": "preserve_existing_nonzero_bank",
+          "enum": [
+            "preserve_existing_nonzero_bank",
+            "require_handoff"
+          ],
+          "title": "Encounter Policy",
+          "type": "string"
+        },
+        "map_ref": {
+          "$ref": "#/$defs/MapRef"
+        },
+        "op": {
+          "const": "place_grass",
+          "default": "place_grass",
+          "title": "Op",
+          "type": "string"
+        },
+        "region": {
+          "discriminator": {
+            "mapping": {
+              "cells": "#/$defs/CellsRegion",
+              "rect": "#/$defs/RectRegion"
+            },
+            "propertyName": "kind"
+          },
+          "oneOf": [
+            {
+              "$ref": "#/$defs/RectRegion"
+            },
+            {
+              "$ref": "#/$defs/CellsRegion"
+            }
+          ],
+          "title": "Region"
+        }
+      },
+      "required": [
+        "map_ref",
+        "region"
+      ],
+      "title": "PlaceGrassOp",
+      "type": "object"
+    },
+    "PlacePropOp": {
+      "additionalProperties": false,
+      "properties": {
+        "footprint_policy": {
+          "default": "solid_obstacle",
+          "enum": [
+            "solid_obstacle",
+            "decorative_keep_perm"
+          ],
+          "title": "Footprint Policy",
+          "type": "string"
+        },
+        "map_ref": {
+          "$ref": "#/$defs/MapRef"
+        },
+        "model_id": {
+          "minimum": 0,
+          "title": "Model Id",
+          "type": "integer"
+        },
+        "op": {
+          "const": "place_prop",
+          "default": "place_prop",
+          "title": "Op",
+          "type": "string"
+        },
+        "rotate_deg": {
+          "default": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "maxItems": 3,
+          "minItems": 3,
+          "prefixItems": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "number"
+            },
+            {
+              "type": "number"
+            }
+          ],
+          "title": "Rotate Deg",
+          "type": "array"
+        },
+        "scale": {
+          "default": [
+            1.0,
+            1.0,
+            1.0
+          ],
+          "maxItems": 3,
+          "minItems": 3,
+          "prefixItems": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "number"
+            },
+            {
+              "type": "number"
+            }
+          ],
+          "title": "Scale",
+          "type": "array"
+        },
+        "scope": {
+          "default": "unshared_chunk_only",
+          "enum": [
+            "unshared_chunk_only",
+            "all_references"
+          ],
+          "title": "Scope",
+          "type": "string"
+        },
+        "surface_id": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Surface Id"
+        },
+        "world_x": {
+          "minimum": 0,
+          "title": "World X",
+          "type": "integer"
+        },
+        "world_z": {
+          "minimum": 0,
+          "title": "World Z",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "map_ref",
+        "model_id",
+        "world_x",
+        "world_z"
+      ],
+      "title": "PlacePropOp",
+      "type": "object"
+    },
+    "RectRegion": {
+      "additionalProperties": false,
+      "properties": {
+        "kind": {
+          "const": "rect",
+          "default": "rect",
+          "title": "Kind",
+          "type": "string"
+        },
+        "x_max": {
+          "minimum": 0,
+          "title": "X Max",
+          "type": "integer"
+        },
+        "x_min": {
+          "minimum": 0,
+          "title": "X Min",
+          "type": "integer"
+        },
+        "z_max": {
+          "minimum": 0,
+          "title": "Z Max",
+          "type": "integer"
+        },
+        "z_min": {
+          "minimum": 0,
+          "title": "Z Min",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "x_min",
+        "z_min",
+        "x_max",
+        "z_max"
+      ],
+      "title": "RectRegion",
+      "type": "object"
+    },
+    "RemoveGrassOp": {
+      "additionalProperties": false,
+      "properties": {
+        "map_ref": {
+          "$ref": "#/$defs/MapRef"
+        },
+        "op": {
+          "const": "remove_grass",
+          "default": "remove_grass",
+          "title": "Op",
+          "type": "string"
+        },
+        "region": {
+          "discriminator": {
+            "mapping": {
+              "cells": "#/$defs/CellsRegion",
+              "rect": "#/$defs/RectRegion"
+            },
+            "propertyName": "kind"
+          },
+          "oneOf": [
+            {
+              "$ref": "#/$defs/RectRegion"
+            },
+            {
+              "$ref": "#/$defs/CellsRegion"
+            }
+          ],
+          "title": "Region"
+        },
+        "restore_permission_word": {
+          "default": 1024,
+          "maximum": 65535,
+          "minimum": 0,
+          "title": "Restore Permission Word",
+          "type": "integer"
+        },
+        "scope": {
+          "default": "unshared_chunk_only",
+          "enum": [
+            "unshared_chunk_only",
+            "all_references"
+          ],
+          "title": "Scope",
+          "type": "string"
+        }
+      },
+      "required": [
+        "map_ref",
+        "region"
+      ],
+      "title": "RemoveGrassOp",
+      "type": "object"
+    },
+    "RemovePropOp": {
+      "additionalProperties": false,
+      "properties": {
+        "map_ref": {
+          "$ref": "#/$defs/MapRef"
+        },
+        "op": {
+          "const": "remove_prop",
+          "default": "remove_prop",
+          "title": "Op",
+          "type": "string"
+        },
+        "prop_stable_id": {
+          "title": "Prop Stable Id",
+          "type": "string"
+        },
+        "restore_footprint_word": {
+          "anyOf": [
+            {
+              "maximum": 65535,
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Restore Footprint Word"
+        },
+        "scope": {
+          "default": "unshared_chunk_only",
+          "enum": [
+            "unshared_chunk_only",
+            "all_references"
+          ],
+          "title": "Scope",
+          "type": "string"
+        }
+      },
+      "required": [
+        "map_ref",
+        "prop_stable_id"
+      ],
+      "title": "RemovePropOp",
+      "type": "object"
+    },
+    "ReplacePropOp": {
+      "additionalProperties": false,
+      "properties": {
+        "map_ref": {
+          "$ref": "#/$defs/MapRef"
+        },
+        "new_model_id": {
+          "minimum": 0,
+          "title": "New Model Id",
+          "type": "integer"
+        },
+        "op": {
+          "const": "replace_prop",
+          "default": "replace_prop",
+          "title": "Op",
+          "type": "string"
+        },
+        "prop_stable_id": {
+          "title": "Prop Stable Id",
+          "type": "string"
+        },
+        "scope": {
+          "default": "unshared_chunk_only",
+          "enum": [
+            "unshared_chunk_only",
+            "all_references"
+          ],
+          "title": "Scope",
+          "type": "string"
+        }
+      },
+      "required": [
+        "map_ref",
+        "prop_stable_id",
+        "new_model_id"
+      ],
+      "title": "ReplacePropOp",
+      "type": "object"
+    }
+  },
+  "additionalProperties": false,
+  "properties": {
+    "expected_tx_revision": {
+      "minimum": 0,
+      "title": "Expected Tx Revision",
+      "type": "integer"
+    },
+    "idempotency_key": {
+      "maxLength": 128,
+      "minLength": 1,
+      "title": "Idempotency Key",
+      "type": "string"
+    },
+    "operations": {
+      "items": {
+        "discriminator": {
+          "mapping": {
+            "move_prop": "#/$defs/MovePropOp",
+            "paint_behavior": "#/$defs/PaintBehaviorOp",
+            "place_grass": "#/$defs/PlaceGrassOp",
+            "place_prop": "#/$defs/PlacePropOp",
+            "remove_grass": "#/$defs/RemoveGrassOp",
+            "remove_prop": "#/$defs/RemovePropOp",
+            "replace_prop": "#/$defs/ReplacePropOp"
+          },
+          "propertyName": "op"
+        },
+        "oneOf": [
+          {
+            "$ref": "#/$defs/PlaceGrassOp"
+          },
+          {
+            "$ref": "#/$defs/RemoveGrassOp"
+          },
+          {
+            "$ref": "#/$defs/PaintBehaviorOp"
+          },
+          {
+            "$ref": "#/$defs/PlacePropOp"
+          },
+          {
+            "$ref": "#/$defs/MovePropOp"
+          },
+          {
+            "$ref": "#/$defs/RemovePropOp"
+          },
+          {
+            "$ref": "#/$defs/ReplacePropOp"
+          }
+        ]
+      },
+      "minItems": 1,
+      "title": "Operations",
+      "type": "array"
+    },
+    "project_id": {
+      "title": "Project Id",
+      "type": "string"
+    },
+    "tx_id": {
+      "title": "Tx Id",
+      "type": "string"
+    }
+  },
+  "required": [
+    "project_id",
+    "tx_id",
+    "expected_tx_revision",
+    "idempotency_key",
+    "operations"
+  ],
+  "title": "StageOpsInput",
+  "type": "object"
+}

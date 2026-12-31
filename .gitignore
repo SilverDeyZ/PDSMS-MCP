@@ -1,0 +1,44 @@
+# Byte-compiled / Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+dist/
+build/
+*.egg-info/
+.pytest_cache/
+
+# Proprietary ROMs, saves, and extracted Nintendo binaries (NEVER commit!)
+*.nds
+*.sav
+*.dsv
+*.narc
+*.nsbmd
+*.nsbtx
+*.nsbca
+*.nsbta
+*.nsbtp
+*.nsbva
+*.nsbma
+*.bdhc
+*.per
+*.bld
+*.imd
+local_rom/
+local_fixtures/
+vendor_spike/
+.pdsms-mcp/
+
+# Java build outputs
+worker-java/build/
+worker-java/classes/
+*.class
+*.jar
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+*.swp
+.idea/
+.vscode/

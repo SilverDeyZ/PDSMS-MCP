@@ -1,0 +1,172 @@
+{
+  "$defs": {
+    "MapRef": {
+      "additionalProperties": false,
+      "properties": {
+        "header_id": {
+          "minimum": 0,
+          "title": "Header Id",
+          "type": "integer"
+        },
+        "matrix_id": {
+          "minimum": 0,
+          "title": "Matrix Id",
+          "type": "integer"
+        },
+        "name": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Name"
+        }
+      },
+      "required": [
+        "header_id",
+        "matrix_id"
+      ],
+      "title": "MapRef",
+      "type": "object"
+    },
+    "RectRegion": {
+      "additionalProperties": false,
+      "properties": {
+        "kind": {
+          "const": "rect",
+          "default": "rect",
+          "title": "Kind",
+          "type": "string"
+        },
+        "x_max": {
+          "minimum": 0,
+          "title": "X Max",
+          "type": "integer"
+        },
+        "x_min": {
+          "minimum": 0,
+          "title": "X Min",
+          "type": "integer"
+        },
+        "z_max": {
+          "minimum": 0,
+          "title": "Z Max",
+          "type": "integer"
+        },
+        "z_min": {
+          "minimum": 0,
+          "title": "Z Min",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "x_min",
+        "z_min",
+        "x_max",
+        "z_max"
+      ],
+      "title": "RectRegion",
+      "type": "object"
+    }
+  },
+  "additionalProperties": false,
+  "properties": {
+    "export_gltf": {
+      "default": false,
+      "title": "Export Gltf",
+      "type": "boolean"
+    },
+    "inline_image": {
+      "default": false,
+      "title": "Inline Image",
+      "type": "boolean"
+    },
+    "land_id": {
+      "anyOf": [
+        {
+          "type": "integer"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Land Id"
+    },
+    "layers": {
+      "anyOf": [
+        {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Layers"
+    },
+    "map_ref": {
+      "$ref": "#/$defs/MapRef"
+    },
+    "mode": {
+      "default": "2d",
+      "enum": [
+        "2d",
+        "3d",
+        "both"
+      ],
+      "title": "Mode",
+      "type": "string"
+    },
+    "pitch_deg": {
+      "default": -60.0,
+      "title": "Pitch Deg",
+      "type": "number"
+    },
+    "project_id": {
+      "title": "Project Id",
+      "type": "string"
+    },
+    "tx_id": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Tx Id"
+    },
+    "viewport": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/RectRegion"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
+    },
+    "yaw_deg": {
+      "default": 0.0,
+      "title": "Yaw Deg",
+      "type": "number"
+    }
+  },
+  "required": [
+    "project_id",
+    "map_ref"
+  ],
+  "title": "RenderInput",
+  "type": "object"
+}

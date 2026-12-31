@@ -1,0 +1,83 @@
+{
+  "$defs": {
+    "TileRef": {
+      "additionalProperties": false,
+      "properties": {
+        "matrix_id": {
+          "minimum": 0,
+          "title": "Matrix Id",
+          "type": "integer"
+        },
+        "surface_id": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Surface Id"
+        },
+        "world_x": {
+          "minimum": 0,
+          "title": "World X",
+          "type": "integer"
+        },
+        "world_z": {
+          "minimum": 0,
+          "title": "World Z",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "matrix_id",
+        "world_x",
+        "world_z"
+      ],
+      "title": "TileRef",
+      "type": "object"
+    }
+  },
+  "additionalProperties": false,
+  "properties": {
+    "approach_height_model": {
+      "anyOf": [
+        {
+          "type": "number"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Approach Height Model"
+    },
+    "project_id": {
+      "title": "Project Id",
+      "type": "string"
+    },
+    "tile_ref": {
+      "$ref": "#/$defs/TileRef"
+    },
+    "tx_id": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Tx Id"
+    }
+  },
+  "required": [
+    "project_id",
+    "tile_ref"
+  ],
+  "title": "GetHeightInput",
+  "type": "object"
+}

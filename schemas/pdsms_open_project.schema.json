@@ -1,0 +1,27 @@
+{
+  "additionalProperties": false,
+  "properties": {
+    "expected_rom_sha256": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Expected Rom Sha256"
+    },
+    "project_alias": {
+      "minLength": 1,
+      "title": "Project Alias",
+      "type": "string"
+    }
+  },
+  "required": [
+    "project_alias"
+  ],
+  "title": "OpenProjectInput",
+  "type": "object"
+}

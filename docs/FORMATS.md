@@ -1,0 +1,69 @@
+# HGSS Binary Formats Reference (Verified Against HeartGold US `IPKE`)
+
+## 1. Coordinate System
+
+- **Matrix cell:** `(mx, mz) = (floor(world_x / 32), floor(world_z / 32))`, index `mz * width + mx`.
+- **Local tile:** `(lx, lz) = (world_x % 32, world_z % 32)`, permission index `lz * 32 + lx`.
+- **Chunk-relative tile center:** `tx = (lx + 0.5) - 16.0`, `tz = (lz + 0.5) - 16.0`.
+- **Chunk-local model space:** `X = tx * 16.0 = (lx + 0.5) * 16 - 256`, `Z = tz * 16.0 = (lz + 0.5) * 16 - 256`.
+- **Height axis:** `Y_model = (Y_bdhc_tiles + matrix_altitude) * 16.0`.
+
+## 2. LandData (`a/0/6/5`, 676 members in HG US)
+
+```
+0x00: u32 length_permissions (0x800)
+0x04: u32 length_buildings   (multiple of 48)
+0x08: u32 length_nsbmd       (starts with "BMD0")
+0x0C: u32 length_bdhc        (starts with "BDHC")
+0x10: u16 marker             (0x1234)
+0x12: u16 length_extra
+0x14: extra[length_extra]    (opaque, preserved byte-for-byte; e.g. 96B on Chunk 112)
+      permissions[2048]      (1024 x u16 LE)
+      buildings[length_buildings]
+      nsbmd[length_nsbmd]
+      bdhc[length_bdhc]
+```
+
+## 3. Permissions (`PER`, 1024 × `u16` LE)
+
+- Low byte (`word & 0xFF`): metatile behavior (`0x02 = tall_grass`, `0x06 = headbutt_tree`, `0x10 = water_river`, `0x15 = water_sea`, `0x38..0x3B = ledges`, `0x4B..0x4C = rock_climb`).
+- High byte (`word >> 8`): movement/collision flags (`0x8000 = solid`).
+- Verified native words: `0x0002` (tall grass), `0x0400` (walkable meadow), `0x0000` (walkable path), `0x8000` (solid obstacle), `0x8006` (headbutt tree), `0x804C` (Rock Climb E/W).
+
+## 4. Buildings / Props (`BLD`, 48 bytes per record)
+
+```
+0x00: u32 model_id
+0x04: s32 x_fx16_16   (tile-relative X; 65536 = 1 tile = 16 model units)
+0x08: s32 y_fx16_16   (tile-relative Y; 65536 = 16 model units)
+0x0C: s32 z_fx16_16   (tile-relative Z)
+0x10: u32 rot_x       (low u16 = angle * 65536 / 360)
+0x14: u32 rot_y
+0x18: u32 rot_z
+0x1C: s32 scale_x     (fx20.12; 0x1000 = 1.0)
+0x20: s32 scale_y     (fx20.12; 0x1000 = 1.0)
+0x24: s32 scale_z     (fx20.12; 0x1000 = 1.0)
+0x28: u8[8] tail      (preserved byte-for-byte; all 0x00 in vanilla HG US)
+```
+
+## 5. HGSS BDHC (16-byte header)
+
+```
+0x00: "BDHC" (4 bytes)
+0x04: u16 n_points, n_slopes, n_consts, n_plates, n_strips, n_indices
+0x10: points[n_points]   -> (s32 x_fx16, s32 z_fx16)
+      slopes[n_slopes]   -> (s32 nx_fx12, s32 ny_fx12, s32 nz_fx12)
+      consts[n_consts]   -> (s32 d_fx16)
+      plates[n_plates]   -> (u16 pt_a, u16 pt_b, u16 slope_idx, u16 const_idx)
+      strips[n_strips]   -> (s32 scanline_z_fx16, u16 count, u16 start_idx)
+      indices[n_indices] -> u16 plate_idx
+```
+
+Height evaluation for a plate covering `(tx, tz)`:
+`y_tiles = (-d - nx * tx - nz * tz) / ny` (with `ny != 0`), `y_model = (y_tiles + matrix_altitude) * 16.0`.
+
+## 6. Native `egrass` Surgical Mesh Edit (`BMD0/MDL0`)
+
+- Locates the chunk's existing `egrass` material/shape via `MDL0` `ResMat` + `SBC` (`MAT` → `SHP`) traversal.
+- Canonically merges target local cells into minimal rectangles and appends `END_VTXS`, `BEGIN_VTXS(1 = GL_QUADS)`, `NORMAL(0x0007FC00)`, and 4× `(TEXCOORD, VTX_16)` per quad at `Y = ground_height_model + 2.0`, `Z_shift = +2.0`, `16 texels/tile` UV repeat.
+- Shifts `ofs_dl` of subsequent shapes, increments `ModelInfo` counts (`num_vertices`, `num_polygons`, `num_quads`), updates `MDL0.size` and `BMD0.file_size`. All other shapes, materials, nodes, and SBC remain byte-identical.

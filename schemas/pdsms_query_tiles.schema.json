@@ -1,0 +1,176 @@
+{
+  "$defs": {
+    "CellsRegion": {
+      "additionalProperties": false,
+      "properties": {
+        "cells": {
+          "items": {
+            "maxItems": 2,
+            "minItems": 2,
+            "prefixItems": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "integer"
+              }
+            ],
+            "type": "array"
+          },
+          "minItems": 1,
+          "title": "Cells",
+          "type": "array"
+        },
+        "kind": {
+          "const": "cells",
+          "default": "cells",
+          "title": "Kind",
+          "type": "string"
+        }
+      },
+      "required": [
+        "cells"
+      ],
+      "title": "CellsRegion",
+      "type": "object"
+    },
+    "MapRef": {
+      "additionalProperties": false,
+      "properties": {
+        "header_id": {
+          "minimum": 0,
+          "title": "Header Id",
+          "type": "integer"
+        },
+        "matrix_id": {
+          "minimum": 0,
+          "title": "Matrix Id",
+          "type": "integer"
+        },
+        "name": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Name"
+        }
+      },
+      "required": [
+        "header_id",
+        "matrix_id"
+      ],
+      "title": "MapRef",
+      "type": "object"
+    },
+    "RectRegion": {
+      "additionalProperties": false,
+      "properties": {
+        "kind": {
+          "const": "rect",
+          "default": "rect",
+          "title": "Kind",
+          "type": "string"
+        },
+        "x_max": {
+          "minimum": 0,
+          "title": "X Max",
+          "type": "integer"
+        },
+        "x_min": {
+          "minimum": 0,
+          "title": "X Min",
+          "type": "integer"
+        },
+        "z_max": {
+          "minimum": 0,
+          "title": "Z Max",
+          "type": "integer"
+        },
+        "z_min": {
+          "minimum": 0,
+          "title": "Z Min",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "x_min",
+        "z_min",
+        "x_max",
+        "z_max"
+      ],
+      "title": "RectRegion",
+      "type": "object"
+    }
+  },
+  "additionalProperties": false,
+  "properties": {
+    "cursor": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Cursor"
+    },
+    "limit": {
+      "default": 64,
+      "maximum": 256,
+      "minimum": 1,
+      "title": "Limit",
+      "type": "integer"
+    },
+    "map_ref": {
+      "$ref": "#/$defs/MapRef"
+    },
+    "project_id": {
+      "title": "Project Id",
+      "type": "string"
+    },
+    "region": {
+      "discriminator": {
+        "mapping": {
+          "cells": "#/$defs/CellsRegion",
+          "rect": "#/$defs/RectRegion"
+        },
+        "propertyName": "kind"
+      },
+      "oneOf": [
+        {
+          "$ref": "#/$defs/RectRegion"
+        },
+        {
+          "$ref": "#/$defs/CellsRegion"
+        }
+      ],
+      "title": "Region"
+    },
+    "tx_id": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Tx Id"
+    }
+  },
+  "required": [
+    "project_id",
+    "map_ref",
+    "region"
+  ],
+  "title": "QueryTilesInput",
+  "type": "object"
+}

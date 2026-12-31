@@ -1,0 +1,11 @@
+{
+  "projects": {
+    "hg_us_copy": {
+      "rom_path": "/path/to/readonly/copy/rom.nds",
+      "workspace_root": "/path/to/workspace/.pdsms-mcp",
+      "ruleset": "pkhg_re_r7_r8",
+      "nds4j_classes": "/path/to/PDSMS-MCP/worker-java/build/nds4j",
+      "java_worker_classpath": "/path/to/PDSMS-MCP/worker-java/build/worker"
+    }
+  }
+}

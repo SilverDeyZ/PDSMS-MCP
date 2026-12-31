@@ -1,0 +1,919 @@
+"""Crash-resumable transactional staging engine with optimistic concurrency & idempotency."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import shutil
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+from pydantic import TypeAdapter
+
+from pdsms_mcp.assets.catalog import AssetCatalog
+from pdsms_mcp.edit.operations import (
+    EditOperation,
+    MovePropOp,
+    PaintBehaviorOp,
+    PlaceGrassOp,
+    PlacePropOp,
+    RemoveGrassOp,
+    RemovePropOp,
+    ReplacePropOp,
+    expand_region_cells,
+)
+from pdsms_mcp.hgss.buildings import BuildingRecord
+from pdsms_mcp.hgss.land import LandChunk
+from pdsms_mcp.hgss.nsbmd import (
+    NsbmdDocument,
+    append_grass_quads_to_nsbmd,
+    remove_grass_quads_from_nsbmd,
+)
+from pdsms_mcp.hgss.permissions import decode_permission_word, semantic_to_permission_word
+from pdsms_mcp.integrations.dspre_handoff import build_encounter_handoff
+from pdsms_mcp.integrations.java_worker import Java3dWorker
+from pdsms_mcp.io.workspace import TransactionWorkspace, atomic_write_bytes, atomic_write_json
+from pdsms_mcp.models import ErrorCode, MapRef, PdsmsError, ValidationReport
+from pdsms_mcp.render.renderer import MapRenderer
+from pdsms_mcp.validate.validator import TransactionValidator
+from pdsms_mcp.world.index import WorldIndex, world_to_local
+
+_OP_LIST_ADAPTER = TypeAdapter(list[EditOperation])
+
+
+def _canonical_hash(obj: Any) -> str:
+    return hashlib.sha256(
+        json.dumps(obj, sort_keys=True, ensure_ascii=False).encode("utf-8")
+    ).hexdigest()
+
+
+class EditEngine:
+    """Persistent, crash-resumable transactional editor over a read-only WorldIndex.
+
+    Writes ONLY inside `<workspace_root>/transactions/<tx_id>/`. Never touches the source ROM.
+    """
+
+    def __init__(
+        self,
+        world: WorldIndex,
+        *,
+        java_worker: Java3dWorker | None = None,
+    ) -> None:
+        self.world = world
+        self.ws = TransactionWorkspace(Path(world.workspace_root))
+        self.catalog = AssetCatalog(world)
+        self.java_worker = java_worker or Java3dWorker()
+        self.validator = TransactionValidator(world, java_worker=self.java_worker)
+        self.renderer = MapRenderer(world, java_worker=self.java_worker)
+
+    def _state_path(self, tx_id: str) -> Path:
+        return self.ws.tx_dir(tx_id) / "state.json"
+
+    def _load_state(self, tx_id: str) -> dict[str, Any]:
+        sp = self._state_path(tx_id)
+        if not sp.is_file():
+            raise PdsmsError(ErrorCode.NOT_FOUND, f"Transaction {tx_id!r} not found")
+        state = json.loads(sp.read_text(encoding="utf-8"))
+        if state.get("base_rom_sha256") != self.world.rom.sha256:
+            raise PdsmsError(
+                ErrorCode.BASE_MISMATCH,
+                f"Transaction {tx_id} targets ROM {state.get('base_rom_sha256')}, "
+                f"but active ROM is {self.world.rom.sha256}",
+            )
+        if state.get("status") == "aborted":
+            raise PdsmsError(ErrorCode.INVALID_OPERATION, f"Transaction {tx_id} was aborted")
+        return state
+
+    def _save_state(self, tx_id: str, state: dict[str, Any]) -> None:
+        atomic_write_json(self._state_path(tx_id), state)
+
+    def _load_staged_chunks(self, tx_id: str, state: dict[str, Any]) -> dict[int, bytes]:
+        tx_dir = self.ws.tx_dir(tx_id)
+        out: dict[int, bytes] = {}
+        for lid_str, meta in state.get("staged_members", {}).items():
+            lid = int(lid_str)
+            p = tx_dir / "chunks" / f"land_{lid}.bin"
+            if not p.is_file():
+                raise PdsmsError(ErrorCode.NOT_FOUND, f"Missing staged chunk file for land_id={lid}")
+            raw = p.read_bytes()
+            if hashlib.sha256(raw).hexdigest() != meta["after_sha256"]:
+                raise PdsmsError(ErrorCode.BASE_MISMATCH, f"Staged chunk {lid} corrupted on disk")
+            out[lid] = raw
+        return out
+
+    def _check_cross_tx_conflicts(self, tx_id: str, write_land_ids: set[int]) -> None:
+        """Detect concurrent active transactions modifying the same LandData member."""
+        for p in self.ws.tx_root.iterdir():
+            if not p.is_dir() or p.name == tx_id:
+                continue
+            sp = p / "state.json"
+            if not sp.is_file():
+                continue
+            other = json.loads(sp.read_text(encoding="utf-8"))
+            if other.get("status") != "open":
+                continue
+            if other.get("base_rom_sha256") != self.world.rom.sha256:
+                continue
+            other_lids = {int(k) for k in other.get("staged_members", {})}
+            overlap = write_land_ids & other_lids
+            if overlap:
+                raise PdsmsError(
+                    ErrorCode.TX_CONFLICT,
+                    f"Active transaction {other['tx_id']!r} already modifies LandData member(s) {sorted(overlap)}",
+                    details={"conflicting_tx_id": other["tx_id"], "land_ids": sorted(overlap)},
+                )
+
+    def begin_edit(
+        self,
+        *,
+        base_revision: str,
+        title: str,
+        declared_scope: list[int] | None = None,
+    ) -> dict[str, Any]:
+        if base_revision != self.world.rom.sha256:
+            raise PdsmsError(
+                ErrorCode.BASE_MISMATCH,
+                f"base_revision {base_revision!r} does not match open ROM sha256 {self.world.rom.sha256!r}",
+            )
+        tx_id = f"tx_{uuid.uuid4().hex[:12]}"
+        tx_dir = self.ws.tx_dir(tx_id)
+        (tx_dir / "chunks").mkdir(parents=True, exist_ok=True)
+        state: dict[str, Any] = {
+            "tx_id": tx_id,
+            "project_id": self.world.project_ref.project_id,
+            "base_rom_sha256": self.world.rom.sha256,
+            "profile": self.world.profile.profile_id,
+            "title": title,
+            "declared_scope": declared_scope or [],
+            "status": "open",
+            "revision": 0,
+            "created_at": datetime.now(timezone.utc).isoformat(),
+            "operations": [],
+            "idempotency_log": {},
+            "staged_members": {},
+            "edited_grass_shapes": {},
+            "affected_maps": [],
+            "handoffs": [],
+            "last_validation": None,
+        }
+        self._save_state(tx_id, state)
+        return {
+            "tx_id": tx_id,
+            "revision": 0,
+            "base_rom_sha256": self.world.rom.sha256,
+            "status": "open",
+            "title": title,
+        }
+
+    def _replay_operations(
+        self,
+        ops: list[EditOperation],
+    ) -> tuple[dict[int, bytes], dict[int, int], list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+        """Deterministically execute all operations from clean base ROM (atomic: fails all on any error).
+
+        Returns:
+          (staged_chunks, edited_grass_shapes, per_op_diagnostics, affected_maps_dicts, handoffs)
+        """
+        staged_chunks: dict[int, bytes] = {}
+        edited_grass_shapes: dict[int, int] = {}
+        diagnostics: list[dict[str, Any]] = []
+        affected_maps: dict[tuple[int, int], MapRef] = {}
+        handoffs: list[dict[str, Any]] = []
+
+        def get_working_chunk(lid: int) -> LandChunk:
+            if lid in staged_chunks:
+                return LandChunk.from_bytes(lid, staged_chunks[lid])
+            return self.world.get_chunk(lid).clone()
+
+        def check_shared(lid: int, scope: str) -> None:
+            refs = self.world.land_references.get(lid, [])
+            if len(refs) > 1 and scope != "all_references":
+                raise PdsmsError(
+                    ErrorCode.SHARED_RESOURCE,
+                    f"LandData chunk {lid} is shared by {len(refs)} matrix cells; "
+                    "pass scope='all_references' explicitly to edit all references.",
+                    details={"land_id": lid, "reference_count": len(refs)},
+                )
+
+        for idx, op in enumerate(ops):
+            mref = op.map_ref
+            hdr = self.world.get_header(mref.header_id)
+            mat = self.world.get_matrix(hdr.matrix_id)
+            affected_maps[(hdr.header_id, hdr.matrix_id)] = MapRef(
+                header_id=hdr.header_id, matrix_id=hdr.matrix_id, name=hdr.name
+            )
+            ev = self.world.get_events(hdr.events_bank)
+
+            if isinstance(op, PlaceGrassOp):
+                cells = expand_region_cells(op.region)
+                # Verify encounter bank BEFORE any write (§8.1)
+                enc = self.world.get_encounter_bank(hdr.wild_encounter_bank)
+                if enc is None or enc.walk_rate <= 0:
+                    handoff = build_encounter_handoff(
+                        header_id=hdr.header_id,
+                        map_name=hdr.name,
+                        current_bank=hdr.wild_encounter_bank,
+                        reason="Map has no active walking/grass wild encounter bank (walk_rate == 0 or bank 0xFF)",
+                    )
+                    if op.encounter_policy == "preserve_existing_nonzero_bank":
+                        raise PdsmsError(
+                            ErrorCode.ENCOUNTER_BANK_INVALID,
+                            f"Map {hdr.name} (header {hdr.header_id}) has no active walking encounter bank "
+                            f"(bank={hdr.wild_encounter_bank}).",
+                            details={"handoff": handoff},
+                        )
+                    handoffs.append(handoff)
+
+                # Group cells by chunk (supports automatic atomic split across chunk boundaries!)
+                by_chunk: dict[int, list[tuple[int, int, int, int, int, int]]] = {}
+                warp_set = {(w.x, w.z) for w in ev.warp_events}
+                npc_tiles = {pt for o in ev.object_events for pt in o.movement_tiles()}
+                for wx, wz in cells:
+                    mx, mz, lx, lz = world_to_local(wx, wz)
+                    lid = mat.get_land_id(mx, mz)
+                    if lid == 0xFFFF:
+                        raise PdsmsError(
+                            ErrorCode.OUT_OF_BOUNDS,
+                            f"Tile ({wx},{wz}) lies outside populated map chunks",
+                        )
+                    if op.constraints.keep_warps and (wx, wz) in warp_set:
+                        raise PdsmsError(
+                            ErrorCode.FOOTPRINT_OCCUPIED,
+                            f"Tile ({wx},{wz}) is occupied by a WarpEvent",
+                        )
+                    if op.constraints.keep_npcs and (wx, wz) in npc_tiles:
+                        raise PdsmsError(
+                            ErrorCode.FOOTPRINT_OCCUPIED,
+                            f"Tile ({wx},{wz}) overlaps an NPC position or movement range",
+                        )
+                    by_chunk.setdefault(lid, []).append((wx, wz, mx, mz, lx, lz))
+
+                chunk_reports: list[dict[str, Any]] = []
+                for lid, c_cells in sorted(by_chunk.items()):
+                    check_shared(lid, op.constraints.scope)
+                    chunk = get_working_chunk(lid)
+                    if chunk.read_only:
+                        raise PdsmsError(
+                            ErrorCode.READ_ONLY_CHUNK,
+                            f"Chunk {lid} is read-only: {chunk.read_only_reason}",
+                        )
+                    bdhc = chunk.parse_bdhc()
+                    grid = chunk.parse_permissions()
+                    prop_tiles = {b.local_tile_approx for b in chunk.parse_buildings()}
+
+                    heights: set[float] = set()
+                    local_list: list[tuple[int, int]] = []
+                    for wx, wz, mx, mz, lx, lz in c_cells:
+                        if (lx, lz) in prop_tiles:
+                            raise PdsmsError(
+                                ErrorCode.FOOTPRINT_OCCUPIED,
+                                f"Tile ({wx},{wz}) is occupied by an existing BLD prop",
+                            )
+                        cands = bdhc.query_candidates(lx, lz, matrix_altitude_tiles=mat.get_altitude(mx, mz))
+                        if len(cands) != 1:
+                            raise PdsmsError(
+                                ErrorCode.SURFACE_AMBIGUOUS,
+                                f"Tile ({wx},{wz}) has {len(cands)} BDHC surfaces (must be unambiguous flat surface)",
+                            )
+                        if cands[0].slope_deg > 0.1:
+                            raise PdsmsError(
+                                ErrorCode.SURFACE_AMBIGUOUS,
+                                f"Tile ({wx},{wz}) is sloped ({cands[0].slope_deg:.2f} deg); MVP place_grass requires flat ground",
+                            )
+                        heights.add(round(cands[0].height_model, 2))
+                        local_list.append((lx, lz))
+
+                    if len(heights) != 1:
+                        raise PdsmsError(
+                            ErrorCode.SURFACE_AMBIGUOUS,
+                            f"Grass region in chunk {lid} spans multiple elevations: {sorted(heights)}",
+                        )
+                    ground_y = next(iter(heights))
+
+                    # 1. Surgical native NSBMD edit FIRST (blocks with MODEL_BACKEND_UNVERIFIED if unsupported!)
+                    new_bmd, mesh_info = append_grass_quads_to_nsbmd(
+                        chunk.nsbmd_raw,
+                        local_cells=local_list,
+                        ground_height_model=ground_y,
+                    )
+                    chunk.set_nsbmd(new_bmd)
+                    edited_grass_shapes[lid] = int(mesh_info["shape_index"])
+
+                    # 2. Couple permission write (verified native 0x0002 tall grass)
+                    tile_changes = []
+                    for wx, wz, _mx, _mz, lx, lz in c_cells:
+                        old_w = grid.get(lx, lz)
+                        grid.set(lx, lz, 0x0002)
+                        tile_changes.append(
+                            {
+                                "world_x": wx,
+                                "world_z": wz,
+                                "before": f"0x{old_w:04X}",
+                                "after": "0x0002",
+                            }
+                        )
+                    chunk.set_permissions(grid)
+                    # BDHC explicitly untouched!
+                    staged_chunks[lid] = chunk.to_bytes()
+                    chunk_reports.append(
+                        {
+                            "land_id": lid,
+                            "ground_height_model": ground_y,
+                            "mesh_edit": mesh_info,
+                            "tiles_changed": len(tile_changes),
+                        }
+                    )
+
+                diagnostics.append(
+                    {
+                        "op_index": idx,
+                        "op": op.op,
+                        "status": "staged",
+                        "chunks": chunk_reports,
+                        "encounter_bank": hdr.wild_encounter_bank,
+                        "encounter_walk_rate": enc.walk_rate if enc else 0,
+                    }
+                )
+
+            elif isinstance(op, RemoveGrassOp):
+                cells = expand_region_cells(op.region)
+                by_chunk_rm: dict[int, list[tuple[int, int, int, int]]] = {}
+                for wx, wz in cells:
+                    mx, mz, lx, lz = world_to_local(wx, wz)
+                    lid = mat.get_land_id(mx, mz)
+                    if lid == 0xFFFF:
+                        raise PdsmsError(ErrorCode.OUT_OF_BOUNDS, f"Tile ({wx},{wz}) out of bounds")
+                    by_chunk_rm.setdefault(lid, []).append((wx, wz, lx, lz))
+
+                rm_reports = []
+                for lid, c_cells in sorted(by_chunk_rm.items()):
+                    check_shared(lid, op.scope)
+                    chunk = get_working_chunk(lid)
+                    local_list = [(lx, lz) for _, _, lx, lz in c_cells]
+                    new_bmd, rm_info = remove_grass_quads_from_nsbmd(
+                        chunk.nsbmd_raw, local_cells=local_list
+                    )
+                    chunk.set_nsbmd(new_bmd)
+                    gshp = NsbmdDocument.from_bytes(new_bmd).find_grass_shape()
+                    if gshp:
+                        edited_grass_shapes[lid] = gshp.index
+                    grid = chunk.parse_permissions()
+                    for _, _, lx, lz in c_cells:
+                        grid.set(lx, lz, op.restore_permission_word)
+                    chunk.set_permissions(grid)
+                    staged_chunks[lid] = chunk.to_bytes()
+                    rm_reports.append({"land_id": lid, **rm_info})
+                diagnostics.append({"op_index": idx, "op": op.op, "status": "staged", "chunks": rm_reports})
+
+            elif isinstance(op, PaintBehaviorOp):
+                if op.semantic_behavior == "tall_grass" and not op.allow_visual_mismatch:
+                    raise PdsmsError(
+                        ErrorCode.GEOMETRY_PERM_MISMATCH,
+                        "Refusing to paint tall_grass permission without 3D mesh geometry; "
+                        "use place_grass instead (or set allow_visual_mismatch=true explicitly).",
+                    )
+                new_word = semantic_to_permission_word(op.semantic_behavior)
+                cells = expand_region_cells(op.region)
+                by_chunk_pb: dict[int, list[tuple[int, int, int, int]]] = {}
+                for wx, wz in cells:
+                    mx, mz, lx, lz = world_to_local(wx, wz)
+                    lid = mat.get_land_id(mx, mz)
+                    if lid == 0xFFFF:
+                        raise PdsmsError(ErrorCode.OUT_OF_BOUNDS, f"Tile ({wx},{wz}) out of bounds")
+                    by_chunk_pb.setdefault(lid, []).append((wx, wz, lx, lz))
+                for lid, c_cells in sorted(by_chunk_pb.items()):
+                    check_shared(lid, op.scope)
+                    chunk = get_working_chunk(lid)
+                    grid = chunk.parse_permissions()
+                    for wx, wz, lx, lz in c_cells:
+                        old_w = grid.get(lx, lz)
+                        if op.expected_old_word is not None and old_w != op.expected_old_word:
+                            raise PdsmsError(
+                                ErrorCode.BASE_MISMATCH,
+                                f"Tile ({wx},{wz}) expected 0x{op.expected_old_word:04X}, found 0x{old_w:04X}",
+                            )
+                        grid.set(lx, lz, new_word)
+                    chunk.set_permissions(grid)
+                    staged_chunks[lid] = chunk.to_bytes()
+                diagnostics.append(
+                    {"op_index": idx, "op": op.op, "status": "staged", "cells": len(cells), "word": f"0x{new_word:04X}"}
+                )
+
+            elif isinstance(op, PlacePropOp):
+                aref = self.catalog.verify_building_compatibility(mref, op.model_id)
+                if not aref.compatible:
+                    code = (
+                        ErrorCode.TEXTURE_MISSING
+                        if any("TEXTURE_MISSING" in r or "PALETTE_MISSING" in r for r in aref.incompatibility_reasons)
+                        else ErrorCode.ASSET_INCOMPATIBLE
+                    )
+                    raise PdsmsError(
+                        code,
+                        f"Building model {op.model_id} is incompatible with {hdr.name}: {aref.incompatibility_reasons}",
+                        details={"asset": aref.model_dump()},
+                    )
+                mx, mz, lx, lz = world_to_local(op.world_x, op.world_z)
+                lid = mat.get_land_id(mx, mz)
+                if lid == 0xFFFF:
+                    raise PdsmsError(ErrorCode.OUT_OF_BOUNDS, f"Tile ({op.world_x},{op.world_z}) out of bounds")
+                check_shared(lid, op.scope)
+                # Prevent placing prop on a warp tile
+                if any(w.x == op.world_x and w.z == op.world_z for w in ev.warp_events):
+                    raise PdsmsError(
+                        ErrorCode.FOOTPRINT_OCCUPIED,
+                        f"Cannot place prop on WarpEvent tile ({op.world_x},{op.world_z})",
+                    )
+                chunk = get_working_chunk(lid)
+                bdhc = chunk.parse_bdhc()
+                cands = bdhc.query_candidates(lx, lz, matrix_altitude_tiles=mat.get_altitude(mx, mz))
+                sel, sel_note = bdhc.select_surface(cands, surface_id=op.surface_id)
+                if sel is None:
+                    raise PdsmsError(
+                        ErrorCode.SURFACE_AMBIGUOUS,
+                        f"No valid BDHC surface at ({op.world_x},{op.world_z}): {sel_note}",
+                    )
+                if len(cands) > 1 and op.surface_id is None:
+                    raise PdsmsError(
+                        ErrorCode.SURFACE_AMBIGUOUS,
+                        f"Ambiguous multi-surface tile ({op.world_x},{op.world_z}) with {len(cands)} surfaces; specify surface_id",
+                    )
+
+                rec, q_err = BuildingRecord.from_tile_anchor(
+                    model_id=op.model_id,
+                    lx=lx,
+                    lz=lz,
+                    height_model=sel.height_model,
+                    rotate_deg=op.rotate_deg,
+                    scale=op.scale,
+                )
+                blds = chunk.parse_buildings()
+                blds.append(rec)
+                chunk.set_buildings(blds)
+                if op.footprint_policy == "solid_obstacle":
+                    grid = chunk.parse_permissions()
+                    grid.set(lx, lz, 0x8000)
+                    chunk.set_permissions(grid)
+                staged_chunks[lid] = chunk.to_bytes()
+                new_stable_id = f"prop_{lid}_{len(blds)-1}_{rec.sha256()[:10]}"
+                diagnostics.append(
+                    {
+                        "op_index": idx,
+                        "op": op.op,
+                        "status": "staged",
+                        "land_id": lid,
+                        "prop_stable_id": new_stable_id,
+                        "model_id": op.model_id,
+                        "position_model": rec.position_model,
+                        "quantization_error_model": q_err,
+                        "selected_surface_id": sel.plate_id,
+                    }
+                )
+
+            elif isinstance(op, (MovePropOp, RemovePropOp, ReplacePropOp)):
+                # Resolve prop across map's chunks
+                found: tuple[int, int, int, int, BuildingRecord] | None = None
+                for mx, mz, lid in mat.cells_for_header(hdr.header_id):
+                    chunk = get_working_chunk(lid)
+                    for r_idx, bld in enumerate(chunk.parse_buildings()):
+                        sid = f"prop_{lid}_{r_idx}_{bld.sha256()[:10]}"
+                        if sid == op.prop_stable_id:
+                            found = (mx, mz, lid, r_idx, bld)
+                            break
+                    if found:
+                        break
+                if found is None:
+                    raise PdsmsError(
+                        ErrorCode.NOT_FOUND,
+                        f"Prop {op.prop_stable_id!r} not found in map {hdr.header_id}",
+                    )
+                mx, mz, lid, r_idx, old_rec = found
+                check_shared(lid, op.scope)
+                chunk = get_working_chunk(lid)
+                blds = chunk.parse_buildings()
+                old_lx, old_lz = old_rec.local_tile_approx
+
+                if isinstance(op, RemovePropOp):
+                    blds.pop(r_idx)
+                    chunk.set_buildings(blds)
+                    if op.restore_footprint_word is not None:
+                        grid = chunk.parse_permissions()
+                        grid.set(old_lx, old_lz, op.restore_footprint_word)
+                        chunk.set_permissions(grid)
+                    staged_chunks[lid] = chunk.to_bytes()
+                    diagnostics.append({"op_index": idx, "op": op.op, "status": "staged", "removed_prop": op.prop_stable_id})
+
+                elif isinstance(op, ReplacePropOp):
+                    aref = self.catalog.verify_building_compatibility(mref, op.new_model_id)
+                    if not aref.compatible:
+                        code = (
+                            ErrorCode.TEXTURE_MISSING
+                            if any("TEXTURE_MISSING" in r or "PALETTE_MISSING" in r for r in aref.incompatibility_reasons)
+                            else ErrorCode.ASSET_INCOMPATIBLE
+                        )
+                        raise PdsmsError(
+                            code,
+                            f"Replacement model {op.new_model_id} incompatible: {aref.incompatibility_reasons}",
+                        )
+                    old_rec.model_id = op.new_model_id
+                    blds[r_idx] = old_rec
+                    chunk.set_buildings(blds)
+                    staged_chunks[lid] = chunk.to_bytes()
+                    diagnostics.append({"op_index": idx, "op": op.op, "status": "staged", "new_model_id": op.new_model_id})
+
+                elif isinstance(op, MovePropOp):
+                    dmx, dmz, dlx, dlz = world_to_local(op.dest_world_x, op.dest_world_z)
+                    dest_lid = mat.get_land_id(dmx, dmz)
+                    if dest_lid == 0xFFFF:
+                        raise PdsmsError(ErrorCode.OUT_OF_BOUNDS, "Destination tile out of bounds")
+                    check_shared(dest_lid, op.scope)
+                    dest_chunk = chunk if dest_lid == lid else get_working_chunk(dest_lid)
+                    bdhc = dest_chunk.parse_bdhc()
+                    cands = bdhc.query_candidates(dlx, dlz, matrix_altitude_tiles=mat.get_altitude(dmx, dmz))
+                    sel, _ = bdhc.select_surface(cands, surface_id=op.surface_id)
+                    if sel is None:
+                        raise PdsmsError(ErrorCode.SURFACE_AMBIGUOUS, "No BDHC surface at move destination")
+                    moved_rec, q_err = BuildingRecord.from_tile_anchor(
+                        model_id=old_rec.model_id,
+                        lx=dlx,
+                        lz=dlz,
+                        height_model=sel.height_model,
+                    )
+                    moved_rec.rot_x_raw = old_rec.rot_x_raw
+                    moved_rec.rot_y_raw = old_rec.rot_y_raw
+                    moved_rec.rot_z_raw = old_rec.rot_z_raw
+                    moved_rec.scale_x_fx12 = old_rec.scale_x_fx12
+                    moved_rec.scale_y_fx12 = old_rec.scale_y_fx12
+                    moved_rec.scale_z_fx12 = old_rec.scale_z_fx12
+                    moved_rec.unknown_tail = old_rec.unknown_tail
+
+                    if dest_lid == lid:
+                        blds[r_idx] = moved_rec
+                        chunk.set_buildings(blds)
+                        grid = chunk.parse_permissions()
+                        if op.restore_old_footprint_word is not None:
+                            grid.set(old_lx, old_lz, op.restore_old_footprint_word)
+                        if op.footprint_policy == "solid_obstacle":
+                            grid.set(dlx, dlz, 0x8000)
+                        chunk.set_permissions(grid)
+                        staged_chunks[lid] = chunk.to_bytes()
+                    else:
+                        blds.pop(r_idx)
+                        chunk.set_buildings(blds)
+                        if op.restore_old_footprint_word is not None:
+                            g_old = chunk.parse_permissions()
+                            g_old.set(old_lx, old_lz, op.restore_old_footprint_word)
+                            chunk.set_permissions(g_old)
+                        staged_chunks[lid] = chunk.to_bytes()
+
+                        d_blds = dest_chunk.parse_buildings()
+                        d_blds.append(moved_rec)
+                        dest_chunk.set_buildings(d_blds)
+                        if op.footprint_policy == "solid_obstacle":
+                            g_new = dest_chunk.parse_permissions()
+                            g_new.set(dlx, dlz, 0x8000)
+                            dest_chunk.set_permissions(g_new)
+                        staged_chunks[dest_lid] = dest_chunk.to_bytes()
+                    diagnostics.append(
+                        {
+                            "op_index": idx,
+                            "op": op.op,
+                            "status": "staged",
+                            "from_land_id": lid,
+                            "to_land_id": dest_lid,
+                            "quantization_error_model": q_err,
+                        }
+                    )
+
+        return (
+            staged_chunks,
+            edited_grass_shapes,
+            diagnostics,
+            [m.model_dump() for m in affected_maps.values()],
+            handoffs,
+        )
+
+    def _persist_replay_result(
+        self,
+        tx_id: str,
+        state: dict[str, Any],
+        staged_chunks: dict[int, bytes],
+        edited_grass_shapes: dict[int, int],
+        affected_maps: list[dict[str, Any]],
+        handoffs: list[dict[str, Any]],
+    ) -> None:
+        tx_dir = self.ws.tx_dir(tx_id)
+        chunks_dir = tx_dir / "chunks"
+        chunks_dir.mkdir(parents=True, exist_ok=True)
+        # Clean stale chunk files no longer modified (e.g. after undo)
+        for existing in chunks_dir.glob("land_*.bin"):
+            existing.unlink()
+
+        staged_meta: dict[str, Any] = {}
+        for lid, raw in sorted(staged_chunks.items()):
+            before = self.world.get_chunk(lid)
+            after = LandChunk.from_bytes(lid, raw)
+            atomic_write_bytes(chunks_dir / f"land_{lid}.bin", raw)
+            staged_meta[str(lid)] = {
+                "archive": self.world.profile.land_data_narc,
+                "member_id": lid,
+                "before_sha256": before.sha256(),
+                "after_sha256": after.sha256(),
+                "before_sections": before.section_hashes(),
+                "after_sections": after.section_hashes(),
+            }
+
+        state["staged_members"] = staged_meta
+        state["edited_grass_shapes"] = {str(k): v for k, v in edited_grass_shapes.items()}
+        state["affected_maps"] = affected_maps
+        state["handoffs"] = handoffs
+        # Any mutation invalidates prior validation digest!
+        state["last_validation"] = None
+        self._save_state(tx_id, state)
+
+    def stage_ops(
+        self,
+        *,
+        tx_id: str,
+        expected_tx_revision: int,
+        idempotency_key: str,
+        operations: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        with self.ws.acquire_lock(f"tx_{tx_id}"):
+            state = self._load_state(tx_id)
+            payload_hash = _canonical_hash(operations)
+
+            # Idempotency check BEFORE revision check so safe retries return identical result
+            idem_entry = state.get("idempotency_log", {}).get(idempotency_key)
+            if idem_entry is not None:
+                if idem_entry["payload_hash"] != payload_hash:
+                    raise PdsmsError(
+                        ErrorCode.IDEMPOTENCY_CONFLICT,
+                        f"idempotency_key {idempotency_key!r} already used with a different payload",
+                    )
+                return idem_entry["result"]
+
+            if state["revision"] != expected_tx_revision:
+                raise PdsmsError(
+                    ErrorCode.TX_CONFLICT,
+                    f"Revision mismatch for {tx_id}: expected {expected_tx_revision}, current {state['revision']}",
+                )
+
+            parsed_new = _OP_LIST_ADAPTER.validate_python(operations)
+            existing_ops = _OP_LIST_ADAPTER.validate_python([o["payload"] for o in state["operations"]])
+            combined_ops = existing_ops + parsed_new
+
+            # Atomic replay — any failure leaves prior staged state completely untouched!
+            staged_chunks, grass_shapes, diags, affected_maps, handoffs = self._replay_operations(
+                combined_ops
+            )
+            self._check_cross_tx_conflicts(tx_id, set(staged_chunks.keys()))
+
+            new_rev = state["revision"] + 1
+            for op_obj in parsed_new:
+                state["operations"].append(
+                    {
+                        "operation_id": f"op_{uuid.uuid4().hex[:10]}",
+                        "revision_added": new_rev,
+                        "payload": op_obj.model_dump(),
+                    }
+                )
+            state["revision"] = new_rev
+            self._persist_replay_result(
+                tx_id, state, staged_chunks, grass_shapes, affected_maps, handoffs
+            )
+
+            result = {
+                "tx_id": tx_id,
+                "revision": new_rev,
+                "staged_operation_count": len(parsed_new),
+                "total_operations": len(state["operations"]),
+                "operation_ids": [o["operation_id"] for o in state["operations"][-len(parsed_new) :]],
+                "diagnostics": diags[-len(parsed_new) :],
+                "modified_chunks": sorted(staged_chunks.keys()),
+                "handoffs": handoffs,
+                "validation_required": True,
+            }
+            state["idempotency_log"][idempotency_key] = {
+                "payload_hash": payload_hash,
+                "result": result,
+            }
+            self._save_state(tx_id, state)
+            return result
+
+    def undo(
+        self,
+        *,
+        tx_id: str,
+        expected_tx_revision: int,
+        operation_id: str | None = None,
+    ) -> dict[str, Any]:
+        with self.ws.acquire_lock(f"tx_{tx_id}"):
+            state = self._load_state(tx_id)
+            if state["revision"] != expected_tx_revision:
+                raise PdsmsError(
+                    ErrorCode.TX_CONFLICT,
+                    f"Revision mismatch for {tx_id}: expected {expected_tx_revision}, current {state['revision']}",
+                )
+            if not state["operations"]:
+                raise PdsmsError(ErrorCode.INVALID_OPERATION, "No operations to undo")
+            if operation_id is None:
+                removed = state["operations"].pop()
+            else:
+                idx = next(
+                    (i for i, o in enumerate(state["operations"]) if o["operation_id"] == operation_id),
+                    None,
+                )
+                if idx is None:
+                    raise PdsmsError(ErrorCode.NOT_FOUND, f"operation_id {operation_id!r} not found")
+                removed = state["operations"].pop(idx)
+
+            remaining = _OP_LIST_ADAPTER.validate_python([o["payload"] for o in state["operations"]])
+            staged_chunks, grass_shapes, _diags, affected_maps, handoffs = self._replay_operations(
+                remaining
+            )
+            state["revision"] += 1
+            self._persist_replay_result(
+                tx_id, state, staged_chunks, grass_shapes, affected_maps, handoffs
+            )
+            return {
+                "tx_id": tx_id,
+                "revision": state["revision"],
+                "undone_operation_id": removed["operation_id"],
+                "remaining_operations": len(state["operations"]),
+                "modified_chunks": sorted(staged_chunks.keys()),
+                "validation_required": True,
+            }
+
+    def abort_edit(self, *, tx_id: str, expected_tx_revision: int) -> dict[str, Any]:
+        with self.ws.acquire_lock(f"tx_{tx_id}"):
+            state = self._load_state(tx_id)
+            if state["revision"] != expected_tx_revision:
+                raise PdsmsError(
+                    ErrorCode.TX_CONFLICT,
+                    f"Revision mismatch for {tx_id}: expected {expected_tx_revision}, current {state['revision']}",
+                )
+            state["status"] = "aborted"
+            self._save_state(tx_id, state)
+            chunks_dir = self.ws.tx_dir(tx_id) / "chunks"
+            if chunks_dir.exists():
+                shutil.rmtree(chunks_dir)
+            return {"tx_id": tx_id, "status": "aborted", "original_rom_intact": True}
+
+    def get_staged_overrides(self, tx_id: str) -> dict[int, bytes]:
+        state = self._load_state(tx_id)
+        return self._load_staged_chunks(tx_id, state)
+
+    def preview_diff(
+        self,
+        *,
+        tx_id: str,
+        expected_tx_revision: int,
+        layers: list[str] | None = None,
+        include_3d: bool = True,
+    ) -> dict[str, Any]:
+        state = self._load_state(tx_id)
+        if state["revision"] != expected_tx_revision:
+            raise PdsmsError(
+                ErrorCode.TX_CONFLICT,
+                f"Revision mismatch: expected {expected_tx_revision}, current {state['revision']}",
+            )
+        staged = self._load_staged_chunks(tx_id, state)
+        tx_dir = self.ws.tx_dir(tx_id)
+        preview_dir = tx_dir / f"preview_r{state['revision']}"
+        preview_dir.mkdir(parents=True, exist_ok=True)
+
+        tile_diffs: list[dict[str, Any]] = []
+        prop_diffs: list[dict[str, Any]] = []
+        diff_coords: set[tuple[int, int]] = set()
+        maps = [MapRef(**m) for m in state.get("affected_maps", [])]
+
+        for mref in maps:
+            mat = self.world.get_matrix(mref.matrix_id)
+            for mx, mz, lid in mat.cells_for_header(mref.header_id):
+                if lid not in staged:
+                    continue
+                b_chunk = self.world.get_chunk(lid)
+                a_chunk = LandChunk.from_bytes(lid, staged[lid])
+                b_grid = b_chunk.parse_permissions()
+                a_grid = a_chunk.parse_permissions()
+                for lz in range(32):
+                    for lx in range(32):
+                        bw, aw = b_grid.get(lx, lz), a_grid.get(lx, lz)
+                        if bw != aw:
+                            wx, wz = mx * 32 + lx, mz * 32 + lz
+                            diff_coords.add((wx, wz))
+                            tile_diffs.append(
+                                {
+                                    "world_x": wx,
+                                    "world_z": wz,
+                                    "land_id": lid,
+                                    "before_hex": f"0x{bw:04X}",
+                                    "after_hex": f"0x{aw:04X}",
+                                    "before_behavior": decode_permission_word(bw).behavior_name,
+                                    "after_behavior": decode_permission_word(aw).behavior_name,
+                                }
+                            )
+                b_blds = b_chunk.parse_buildings()
+                a_blds = a_chunk.parse_buildings()
+                if [r.sha256() for r in b_blds] != [r.sha256() for r in a_blds]:
+                    prop_diffs.append(
+                        {
+                            "land_id": lid,
+                            "before_count": len(b_blds),
+                            "after_count": len(a_blds),
+                        }
+                    )
+
+        renders: dict[str, Any] = {}
+        if maps:
+            primary_map = maps[0]
+            viewport = None
+            if diff_coords:
+                xs = [c[0] for c in diff_coords]
+                zs = [c[1] for c in diff_coords]
+                viewport = (max(0, min(xs) - 6), max(0, min(zs) - 6), max(xs) + 6, max(zs) + 6)
+            renders["before_2d"] = self.renderer.render_2d_annotated(
+                primary_map,
+                preview_dir / "before_2d.png",
+                viewport=viewport,
+                layers=layers,
+                diff_tiles=diff_coords,
+                title_suffix="BEFORE",
+            )
+            renders["after_2d"] = self.renderer.render_2d_annotated(
+                primary_map,
+                preview_dir / "after_2d.png",
+                viewport=viewport,
+                layers=layers,
+                overrides=staged,
+                diff_tiles=diff_coords,
+                title_suffix="AFTER",
+            )
+            if include_3d and staged and self.java_worker.available:
+                first_lid = sorted(staged)[0]
+                renders["before_3d"] = self.renderer.render_3d_chunk(
+                    primary_map, first_lid, preview_dir / f"before_3d_chunk_{first_lid}.png"
+                )
+                renders["after_3d"] = self.renderer.render_3d_chunk(
+                    primary_map,
+                    first_lid,
+                    preview_dir / f"after_3d_chunk_{first_lid}.png",
+                    out_gltf=preview_dir / f"after_3d_chunk_{first_lid}.gltf",
+                    overrides=staged,
+                )
+
+        return {
+            "tx_id": tx_id,
+            "revision": state["revision"],
+            "tile_diff_count": len(tile_diffs),
+            "tile_diffs": tile_diffs[:256],
+            "prop_diffs": prop_diffs,
+            "modified_chunks": sorted(staged.keys()),
+            "renders": renders,
+        }
+
+    def validate_tx(
+        self,
+        *,
+        tx_id: str,
+        expected_tx_revision: int,
+        badge_profiles: list[list[str]] | None = None,
+    ) -> ValidationReport:
+        with self.ws.acquire_lock(f"tx_{tx_id}"):
+            state = self._load_state(tx_id)
+            if state["revision"] != expected_tx_revision:
+                raise PdsmsError(
+                    ErrorCode.TX_CONFLICT,
+                    f"Revision mismatch: expected {expected_tx_revision}, current {state['revision']}",
+                )
+            staged = self._load_staged_chunks(tx_id, state)
+            maps = [MapRef(**m) for m in state.get("affected_maps", [])]
+            grass_shapes = {int(k): int(v) for k, v in state.get("edited_grass_shapes", {}).items()}
+            report = self.validator.validate(
+                tx_id=tx_id,
+                revision=state["revision"],
+                staged_chunks=staged,
+                affected_maps=maps,
+                edited_grass_shapes=grass_shapes,
+                badge_profiles=badge_profiles,
+            )
+            state["last_validation"] = report.model_dump()
+            self._save_state(tx_id, state)
+            return report
+
+    def get_state_for_export(self, tx_id: str, validation_digest: str) -> tuple[dict[str, Any], dict[int, bytes]]:
+        state = self._load_state(tx_id)
+        lv = state.get("last_validation")
+        if not lv or lv.get("status") != "valid" or lv.get("revision") != state["revision"]:
+            raise PdsmsError(
+                ErrorCode.VALIDATION_STALE,
+                "Transaction has no fresh passing validation for its current revision; run pdsms_validate first.",
+            )
+        if lv.get("validation_digest") != validation_digest:
+            raise PdsmsError(
+                ErrorCode.VALIDATION_STALE,
+                f"validation_digest mismatch: expected {lv.get('validation_digest')}, got {validation_digest}",
+            )
+        return state, self._load_staged_chunks(tx_id, state)

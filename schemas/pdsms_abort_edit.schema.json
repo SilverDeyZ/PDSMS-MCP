@@ -1,0 +1,25 @@
+{
+  "additionalProperties": false,
+  "properties": {
+    "expected_tx_revision": {
+      "minimum": 0,
+      "title": "Expected Tx Revision",
+      "type": "integer"
+    },
+    "project_id": {
+      "title": "Project Id",
+      "type": "string"
+    },
+    "tx_id": {
+      "title": "Tx Id",
+      "type": "string"
+    }
+  },
+  "required": [
+    "project_id",
+    "tx_id",
+    "expected_tx_revision"
+  ],
+  "title": "AbortEditInput",
+  "type": "object"
+}

@@ -1,0 +1,70 @@
+{
+  "$defs": {
+    "MapRef": {
+      "additionalProperties": false,
+      "properties": {
+        "header_id": {
+          "minimum": 0,
+          "title": "Header Id",
+          "type": "integer"
+        },
+        "matrix_id": {
+          "minimum": 0,
+          "title": "Matrix Id",
+          "type": "integer"
+        },
+        "name": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Name"
+        }
+      },
+      "required": [
+        "header_id",
+        "matrix_id"
+      ],
+      "title": "MapRef",
+      "type": "object"
+    }
+  },
+  "additionalProperties": false,
+  "properties": {
+    "include_neighbors": {
+      "default": false,
+      "title": "Include Neighbors",
+      "type": "boolean"
+    },
+    "map_ref": {
+      "$ref": "#/$defs/MapRef"
+    },
+    "project_id": {
+      "title": "Project Id",
+      "type": "string"
+    },
+    "tx_id": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Tx Id"
+    }
+  },
+  "required": [
+    "project_id",
+    "map_ref"
+  ],
+  "title": "InspectMapInput",
+  "type": "object"
+}
