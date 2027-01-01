@@ -49,14 +49,21 @@ def build_synthetic_nsbmd(
     include_egrass: bool = True,
     texture_name: str = "egrass",
     palette_name: str = "egrass_pl",
+    terrain_shapes=None,
 ) -> bytes:
     """Build a minimal valid BMD0/MDL0 binary with 2 shapes (ground + optional egrass)."""
-    mat_names = ["ground", "egrass"] if include_egrass else ["ground"]
+    mat_names = [name for name,_ in terrain_shapes] if terrain_shapes else (["ground", "egrass"] if include_egrass else ["ground"])
     mat_dict = _build_nns_dict([(n, struct.pack("<I", 0)) for n in mat_names])
 
     # tex_to_mat & pal_to_mat
     tex_list_off = 4 + len(mat_dict)
-    if include_egrass:
+    if terrain_shapes:
+        texture_names={"tree01":"tree01gs","tree01_re":"tree01_re","tree01_un":"tree01_un","grass01":"grass01gs","ground":"ground_tx"}
+        palette_names={"tree01":"tree01","tree01_re":"tree01_re","tree01_un":"tree01_un","grass01":"grass01","ground":"ground_pl"}
+        tex_entries=[(texture_names[name],struct.pack("<HBB",i,1,0)) for i,name in enumerate(mat_names)]
+        pal_entries=[(palette_names[name],struct.pack("<HBB",i,1,0)) for i,name in enumerate(mat_names)]
+        id_bytes=bytes(range(len(mat_names)))
+    elif include_egrass:
         tex_entries = [("ground_tx", struct.pack("<HBB", 0, 1, 0)), (texture_name, struct.pack("<HBB", 1, 1, 0))]
         pal_entries = [("ground_pl", struct.pack("<HBB", 0, 1, 0)), (palette_name, struct.pack("<HBB", 1, 1, 0))]
         id_bytes = bytes([0, 1])
@@ -73,7 +80,10 @@ def build_synthetic_nsbmd(
     ofs_pal = ofs_tex + len(tmp_tex)
     ids_off = ofs_pal + len(tmp_pal)
 
-    if include_egrass:
+    if terrain_shapes:
+        tex_dict=_build_nns_dict([(texture_names[name],struct.pack("<HBB",ids_off+i,1,0)) for i,name in enumerate(mat_names)])
+        pal_dict=_build_nns_dict([(palette_names[name],struct.pack("<HBB",ids_off+i,1,0)) for i,name in enumerate(mat_names)])
+    elif include_egrass:
         tex_dict = _build_nns_dict([
             ("ground_tx", struct.pack("<HBB", ids_off, 1, 0)),
             (texture_name, struct.pack("<HBB", ids_off + 1, 1, 0)),
@@ -91,6 +101,8 @@ def build_synthetic_nsbmd(
 
     # SBC: MAT(0) SHP(0) [MAT(1) SHP(1)] RET
     sbc = bytes([0x04, 0x00, 0x05, 0x00] + ([0x04, 0x01, 0x05, 0x01] if include_egrass else []) + [0x01])
+    if terrain_shapes:
+        sbc=bytes(sum(([0x04,i,0x05,i] for i in range(len(mat_names))),[])+[0x01])
     while len(sbc) % 4 != 0:
         sbc += b"\x00"
 
@@ -99,6 +111,10 @@ def build_synthetic_nsbmd(
     dl1 = pack_gx_commands([(0x40, [1]), (0x21, [0x0007FC00]), (0x41, [])])
     shp_names = ["polygon0", "polygon1"] if include_egrass else ["polygon0"]
     dls = [dl0, dl1] if include_egrass else [dl0]
+    if terrain_shapes:
+        from pdsms_mcp.hgss.smart_grass import _display
+        shp_names=[f"polygon{i}" for i in range(len(terrain_shapes))]
+        dls=[_display(qs,64.0) for _,qs in terrain_shapes]
 
     # Build Shape dict + 16B shape headers + DLs
     dummy_shp_dict = _build_nns_dict([(n, struct.pack("<I", 0)) for n in shp_names])
@@ -116,7 +132,11 @@ def build_synthetic_nsbmd(
     shp_section = shp_dict + bytes(shp_hdrs) + b"".join(dls)
 
     # Model header (64 bytes)
-    ofs_sbc = 64
+    nodes=b""
+    if terrain_shapes:
+        stub=_build_nns_dict([("identity",struct.pack("<I",0))])
+        nodes=_build_nns_dict([("identity",struct.pack("<I",len(stub)))])+struct.pack("<HH",7,0x1000)
+    ofs_sbc = 64+len(nodes)
     ofs_mat = ofs_sbc + len(sbc)
     ofs_shp = ofs_mat + len(mat_section)
     m_size = ofs_shp + len(shp_section)
@@ -127,11 +147,12 @@ def build_synthetic_nsbmd(
     struct.pack_into("<5I", m_hdr, 0, m_size, ofs_sbc, ofs_mat, ofs_shp, ofs_evp)
     struct.pack_into("<7B", m_hdr, 20, 0, 0, 0, 1, len(mat_names), len(shp_names), 0)
     struct.pack_into("<2i", m_hdr, 28, pos_scale_fx, inv_scale_fx)
-    struct.pack_into("<4H", m_hdr, 36, 0, 0, 0, 0)
+    nq=sum(len(qs) for _,qs in terrain_shapes) if terrain_shapes else 0
+    struct.pack_into("<4H", m_hdr, 36, 4*nq, nq, 0, nq)
     struct.pack_into("<6h", m_hdr, 44, -8192, 0, -8192, 16384, 1024, 16384)
     struct.pack_into("<i", m_hdr, 56, pos_scale_fx)
 
-    model_blob = bytes(m_hdr) + sbc + mat_section + shp_section
+    model_blob = bytes(m_hdr) + nodes + sbc + mat_section + shp_section
     tmp_mdict = _build_nns_dict([(model_name, struct.pack("<I", 0))])
     mdl_dict = _build_nns_dict([(model_name, struct.pack("<I", 8 + len(tmp_mdict)))])
     mdl_size = 8 + len(mdl_dict) + len(model_blob)
@@ -165,7 +186,7 @@ def build_synthetic_land_chunk(
     return hdr + extra_raw + per_raw + bld_raw + bmd_raw + bdhc_raw
 
 
-def build_synthetic_hgss_rom(out_path: Path) -> Path:
+def build_synthetic_hgss_rom(out_path: Path, *, native_terrain=False) -> Path:
     """Create a self-contained synthetic HGSS-compatible NDS ROM for offline CI tests.
 
     Layout:
@@ -206,6 +227,35 @@ def build_synthetic_hgss_rom(out_path: Path) -> Path:
     chunk2 = build_synthetic_land_chunk(per_words=[0x0400] * 1024, include_egrass=True)
     chunk3 = build_synthetic_land_chunk(per_words=[0x0400] * 1024, include_egrass=False, bdhc=sloped_bdhc)
 
+    if native_terrain:
+        from pdsms_mcp.hgss.land import LandChunk
+        from pdsms_mcp.hgss.smart_grass import Quad,make_quad
+        fronts=[];backs=[];forest=[];lawn=[]
+        def face(x,z,width,u0,u1,rear=False):
+            x0=x*16-256;zb=(z+2)*16-256-(7 if rear else 6)
+            return Quad(((x0,16,zb,u0,64),(x0+width,16,zb,u1,64),
+                         (x0+width,65.34375,zb-40.765625,u1,0),(x0,65.34375,zb-40.765625,u0,0)),0x18b51800)
+        def base(x,z,width,qs,word):
+            qs.append(make_quad(x*2,z*2,(x+width)*2-1,(z+2)*2-1,16,0,0,0))
+            for j in range(z,z+2):
+                for i in range(x,x+width):per1[j*32+i]=word
+        for x,z in ((5,20),(20,7)):
+            base(x,z,2,forest,0x8006);fronts.append(face(x-1,z,64,0,64))
+        # Complete pair: left cap, right cap and native rear filler (same z base).
+        x,z=18,20;base(x,z,4,forest,0x8006)
+        fronts.append(face(x-1,z,40,0,40))
+        def translated_face(q,delta):
+            return Quad(tuple((a+delta,b,c,u,v) for a,b,c,u,v in q.vertices),q.normal)
+        fronts.append(translated_face(face(x,z,40,24,64),40))
+        backs.append(translated_face(face(x,z,16,24,40),24))
+        for x,z,width in ((5,7,2),(26,7,2),(22,14,4)):
+            base(x,z,width,lawn,0x0400)
+        # Extra unrelated shape to verify byte preservation.
+        dec=[make_quad(2,2,3,3,16,0,0,0)]
+        terrain_shapes=[("tree01",fronts),("tree01_re",backs),("tree01_un",forest),("grass01",lawn),("ground",dec)]
+        chunk1=LandChunk.from_bytes(1,build_synthetic_land_chunk(per_words=per1))
+        chunk1.set_nsbmd(build_synthetic_nsbmd(terrain_shapes=terrain_shapes))
+        chunk1=chunk1.to_bytes()
     land_narc = NarcArchive.build_minimal([chunk0, chunk1, chunk2, chunk3]).to_bytes()
 
     # Matrix 0: 3x2 grid
@@ -232,7 +282,9 @@ def build_synthetic_hgss_rom(out_path: Path) -> Path:
     abld_narc = NarcArchive.build_minimal([struct.pack("<HH", 1, 0)]).to_bytes()
 
     map_tex_narc = NarcArchive.build_minimal(
-        [build_synthetic_nsbtx(["ground_tx", "egrass"], ["ground_pl", "egrass_pl"])]
+        [build_synthetic_nsbtx(
+            ["ground_tx", "egrass"]+(["tree01gs","tree01_re","tree01_un","grass01gs"] if native_terrain else []),
+            ["ground_pl", "egrass_pl"]+(["tree01","tree01_re","tree01_un","grass01"] if native_terrain else []))]
     ).to_bytes()
     bld_tex_narc = NarcArchive.build_minimal(
         [build_synthetic_nsbtx(["prop_ok_tx"], ["prop_ok_pl"])]

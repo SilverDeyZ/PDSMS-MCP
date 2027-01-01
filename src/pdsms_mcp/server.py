@@ -20,6 +20,7 @@ from pydantic import Field, ValidationError
 from pdsms_mcp import __version__
 from pdsms_mcp.assets.catalog import AssetCatalog
 from pdsms_mcp.edit.engine import EditEngine
+from pdsms_mcp.edit.native_terrain import inspect_world
 from pdsms_mcp.edit.operations import EditOperation, RectRegion, RegionSpec, expand_region_cells
 from pdsms_mcp.integrations.hg_engine import export_patch_bundle
 from pdsms_mcp.integrations.java_worker import Java3dWorker
@@ -64,6 +65,15 @@ class QueryTilesInput(StrictModel):
     region: RegionSpec
     limit: int = Field(default=64, ge=1, le=256)
     cursor: str | None = None
+
+
+class InspectTerrainInput(StrictModel):
+    project_id: str
+    map_ref: MapRef
+    region: RectRegion
+    mode: Literal["tree", "lawn"] = "tree"
+    family: Literal["tree01"] = "tree01"
+    tx_id: str | None = None
 
 
 class GetHeightInput(StrictModel):
@@ -206,6 +216,7 @@ class PdsmsServerApp:
             ToolSpec("pdsms_find_map", "Search maps by name or header ID and return MapRef + chunk bounds.", FindMapInput, ro, self._tool_find_map),
             ToolSpec("pdsms_inspect_map", "Inspect map headers, chunks, AreaData, encounters, events, props & hashes.", InspectMapInput, ro, self._tool_inspect_map),
             ToolSpec("pdsms_query_tiles", "Query raw + semantic permissions, BDHC surfaces & occupancy for tiles.", QueryTilesInput, ro, self._tool_query_tiles),
+            ToolSpec("pdsms_inspect_terrain", "Inspect one native tree01 motif or compatible lawn donor with a content-bound selection digest; refuses ambiguous geometry.", InspectTerrainInput, ro, self._tool_inspect_terrain),
             ToolSpec("pdsms_get_height", "Return all BDHC height candidates, normals, slopes & selected surface.", GetHeightInput, ro, self._tool_get_height),
             ToolSpec("pdsms_find_assets", "List area-compatible building models and native grass motifs.", FindAssetsInput, ro, self._tool_find_assets),
             ToolSpec("pdsms_render", "Render annotated 2D PNG and/or Nds4j 3D textured chunk PNG (+ optional glTF).", RenderInput, ro, self._tool_render),
@@ -310,6 +321,7 @@ class PdsmsServerApp:
                     "native_read": True,
                     "native_prop_edit": True,
                     "native_grass_edit": True,
+                    "native_terrain_edit": True,
                     "pdsms_authoring": False,
                     "auto_build": False,
                 },
@@ -386,6 +398,11 @@ class PdsmsServerApp:
         ]
         next_cursor = str(offset + inp.limit) if offset + inp.limit < len(cells) else None
         return {"total": len(cells), "tiles": tiles, "next_cursor": next_cursor}, []
+
+    def _tool_inspect_terrain(self, inp: InspectTerrainInput) -> tuple[dict[str, Any], list[Path]]:
+        sess=self._get_session(inp.project_id)
+        ov=sess.engine.get_staged_overrides(inp.tx_id) if inp.tx_id else None
+        return inspect_world(sess.world,inp.map_ref,inp.region,inp.mode,overrides=ov), []
 
     def _tool_get_height(self, inp: GetHeightInput) -> tuple[dict[str, Any], list[Path]]:
         sess = self._get_session(inp.project_id)

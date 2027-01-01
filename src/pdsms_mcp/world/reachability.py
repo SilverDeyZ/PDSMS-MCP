@@ -24,6 +24,9 @@ class ReachabilityResult:
     npc_reachability: dict[str, bool] = field(default_factory=dict)
     exit_edges_connected: dict[str, int] = field(default_factory=dict)
     unmodeled_notes: list[str] = field(default_factory=list)
+    # Only populated for strict terrain preflight; not included in public reports.
+    component_labels: dict[tuple[int,int],int] = field(default_factory=dict)
+    strong_component_labels: dict[tuple[int,int],int] = field(default_factory=dict)
 
 
 def _unlocked_hms(ruleset_name: str, badges: set[str]) -> set[str]:
@@ -39,6 +42,7 @@ def analyze_map_reachability(
     badges: list[str] | None = None,
     ruleset: str | None = None,
     overrides: dict[int, bytes] | None = None,
+    preserve_static_objects: bool = False,
 ) -> ReachabilityResult:
     """Build a directed graph over the map's tiles respecting ledges, Surf, Rock Climb, and BDHC height steps."""
     rs_name = ruleset or world.ruleset
@@ -72,6 +76,8 @@ def analyze_map_reachability(
                 tile_heights[(wx, wz)] = [c.height_model for c in cands]
 
     def can_stand_on(wx: int, wz: int) -> bool:
+        if preserve_static_objects and (wx,wz) in npc_static:
+            return False
         word = tile_perm.get((wx, wz))
         if word is None:
             return False
@@ -202,6 +208,31 @@ def analyze_map_reachability(
         "Dynamic story flags, Cut/Rock Smash script objects, and script warps remain UNKNOWN without in-game QA.",
     ]
 
+    # Strict native-terrain preflight also preserves one-way boundaries.
+    # Iterative Kosaraju avoids recursion limits on full outdoor maps.
+    strong_labels={}
+    if preserve_static_objects:
+        visited=set();finished=[]
+        for seed0 in sorted(walkable):
+            if seed0 in visited:continue
+            visited.add(seed0);stack=[(seed0,iter(adj[seed0]))]
+            while stack:
+                node,children=stack[-1]
+                try:nxt=next(children)
+                except StopIteration:
+                    finished.append(node);stack.pop();continue
+                if nxt not in visited:
+                    visited.add(nxt);stack.append((nxt,iter(adj[nxt])))
+        scc=0
+        for seed0 in reversed(finished):
+            if seed0 in strong_labels:continue
+            strong_labels[seed0]=scc;stack=[seed0]
+            while stack:
+                for nxt in rev_adj[stack.pop()]:
+                    if nxt not in strong_labels:
+                        strong_labels[nxt]=scc;stack.append(nxt)
+            scc+=1
+
     return ReachabilityResult(
         map_header_id=hdr.header_id,
         ruleset=rs_name,
@@ -213,4 +244,6 @@ def analyze_map_reachability(
         npc_reachability=npc_reach,
         exit_edges_connected=exits,
         unmodeled_notes=notes,
+        component_labels={p:i for i,c in enumerate(components) for p in c} if preserve_static_objects else {},
+        strong_component_labels=strong_labels,
     )

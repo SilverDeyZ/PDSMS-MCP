@@ -1,0 +1,123 @@
+{
+  "$defs": {
+    "MapRef": {
+      "additionalProperties": false,
+      "properties": {
+        "header_id": {
+          "minimum": 0,
+          "title": "Header Id",
+          "type": "integer"
+        },
+        "matrix_id": {
+          "minimum": 0,
+          "title": "Matrix Id",
+          "type": "integer"
+        },
+        "name": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Name"
+        }
+      },
+      "required": [
+        "header_id",
+        "matrix_id"
+      ],
+      "title": "MapRef",
+      "type": "object"
+    },
+    "RectRegion": {
+      "additionalProperties": false,
+      "properties": {
+        "kind": {
+          "const": "rect",
+          "default": "rect",
+          "title": "Kind",
+          "type": "string"
+        },
+        "x_max": {
+          "minimum": 0,
+          "title": "X Max",
+          "type": "integer"
+        },
+        "x_min": {
+          "minimum": 0,
+          "title": "X Min",
+          "type": "integer"
+        },
+        "z_max": {
+          "minimum": 0,
+          "title": "Z Max",
+          "type": "integer"
+        },
+        "z_min": {
+          "minimum": 0,
+          "title": "Z Min",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "x_min",
+        "z_min",
+        "x_max",
+        "z_max"
+      ],
+      "title": "RectRegion",
+      "type": "object"
+    }
+  },
+  "additionalProperties": false,
+  "properties": {
+    "family": {
+      "const": "tree01",
+      "default": "tree01",
+      "title": "Family",
+      "type": "string"
+    },
+    "map_ref": {
+      "$ref": "#/$defs/MapRef"
+    },
+    "mode": {
+      "default": "tree",
+      "enum": [
+        "tree",
+        "lawn"
+      ],
+      "title": "Mode",
+      "type": "string"
+    },
+    "project_id": {
+      "title": "Project Id",
+      "type": "string"
+    },
+    "region": {
+      "$ref": "#/$defs/RectRegion"
+    },
+    "tx_id": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Tx Id"
+    }
+  },
+  "required": [
+    "project_id",
+    "map_ref",
+    "region"
+  ],
+  "title": "InspectTerrainInput",
+  "type": "object"
+}

@@ -178,6 +178,80 @@
       "title": "MovePropOp",
       "type": "object"
     },
+    "NativeTerrainOp": {
+      "additionalProperties": false,
+      "properties": {
+        "donor": {
+          "$ref": "#/$defs/TerrainSelectionRef"
+        },
+        "family": {
+          "const": "tree01",
+          "default": "tree01",
+          "title": "Family",
+          "type": "string"
+        },
+        "lawn_donor": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TerrainSelectionRef"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "map_ref": {
+          "$ref": "#/$defs/MapRef"
+        },
+        "op": {
+          "enum": [
+            "remove_terrain_motif",
+            "move_terrain_motif",
+            "replace_terrain_motif"
+          ],
+          "title": "Op",
+          "type": "string"
+        },
+        "permissions": {
+          "items": {
+            "$ref": "#/$defs/TerrainPermissionChange"
+          },
+          "maxItems": 16,
+          "minItems": 4,
+          "title": "Permissions",
+          "type": "array"
+        },
+        "retained_side": {
+          "anyOf": [
+            {
+              "enum": [
+                "left",
+                "right"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Retained Side"
+        },
+        "target": {
+          "$ref": "#/$defs/TerrainSelectionRef"
+        }
+      },
+      "required": [
+        "op",
+        "map_ref",
+        "target",
+        "donor",
+        "permissions"
+      ],
+      "title": "NativeTerrainOp",
+      "type": "object"
+    },
     "PaintBehaviorOp": {
       "additionalProperties": false,
       "properties": {
@@ -616,6 +690,60 @@
       ],
       "title": "ReplacePropOp",
       "type": "object"
+    },
+    "TerrainPermissionChange": {
+      "additionalProperties": false,
+      "properties": {
+        "expected_old_word": {
+          "maximum": 65535,
+          "minimum": 0,
+          "title": "Expected Old Word",
+          "type": "integer"
+        },
+        "new_word": {
+          "maximum": 65535,
+          "minimum": 0,
+          "title": "New Word",
+          "type": "integer"
+        },
+        "world_x": {
+          "minimum": 0,
+          "title": "World X",
+          "type": "integer"
+        },
+        "world_z": {
+          "minimum": 0,
+          "title": "World Z",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "world_x",
+        "world_z",
+        "expected_old_word",
+        "new_word"
+      ],
+      "title": "TerrainPermissionChange",
+      "type": "object"
+    },
+    "TerrainSelectionRef": {
+      "additionalProperties": false,
+      "properties": {
+        "region": {
+          "$ref": "#/$defs/RectRegion"
+        },
+        "selection_digest": {
+          "pattern": "^[0-9a-f]{64}$",
+          "title": "Selection Digest",
+          "type": "string"
+        }
+      },
+      "required": [
+        "region",
+        "selection_digest"
+      ],
+      "title": "TerrainSelectionRef",
+      "type": "object"
     }
   },
   "additionalProperties": false,
@@ -636,16 +764,22 @@
         "discriminator": {
           "mapping": {
             "move_prop": "#/$defs/MovePropOp",
+            "move_terrain_motif": "#/$defs/NativeTerrainOp",
             "paint_behavior": "#/$defs/PaintBehaviorOp",
             "place_grass": "#/$defs/PlaceGrassOp",
             "place_prop": "#/$defs/PlacePropOp",
             "remove_grass": "#/$defs/RemoveGrassOp",
             "remove_prop": "#/$defs/RemovePropOp",
-            "replace_prop": "#/$defs/ReplacePropOp"
+            "remove_terrain_motif": "#/$defs/NativeTerrainOp",
+            "replace_prop": "#/$defs/ReplacePropOp",
+            "replace_terrain_motif": "#/$defs/NativeTerrainOp"
           },
           "propertyName": "op"
         },
         "oneOf": [
+          {
+            "$ref": "#/$defs/NativeTerrainOp"
+          },
           {
             "$ref": "#/$defs/PlaceGrassOp"
           },

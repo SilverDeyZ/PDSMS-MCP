@@ -126,8 +126,32 @@ class ReplacePropOp(StrictModel):
     scope: Literal["unshared_chunk_only", "all_references"] = "unshared_chunk_only"
 
 
+class TerrainPermissionChange(StrictModel):
+    world_x: int = Field(ge=0)
+    world_z: int = Field(ge=0)
+    expected_old_word: int = Field(ge=0, le=0xFFFF)
+    new_word: int = Field(ge=0, le=0xFFFF)
+
+
+class TerrainSelectionRef(StrictModel):
+    region: RectRegion
+    selection_digest: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+
+class NativeTerrainOp(StrictModel):
+    op: Literal["remove_terrain_motif", "move_terrain_motif", "replace_terrain_motif"]
+    map_ref: MapRef
+    family: Literal["tree01"] = "tree01"
+    target: TerrainSelectionRef
+    donor: TerrainSelectionRef
+    lawn_donor: TerrainSelectionRef | None = None
+    retained_side: Literal["left", "right"] | None = None
+    permissions: list[TerrainPermissionChange] = Field(min_length=4, max_length=16)
+
+
 EditOperation = Annotated[
     Union[
+        NativeTerrainOp,
         PlaceGrassOp,
         RemoveGrassOp,
         PaintBehaviorOp,

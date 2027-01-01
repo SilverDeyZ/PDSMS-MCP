@@ -1,15 +1,15 @@
 # PDSMS-MCP — STATE.md
 
-**Dernière mise à jour :** 2026-12-31  
-**Version :** `0.2.0` (jalon **P0.2 Smart Drawing**)
-**Dépôt :** `SilverDeyZ/PDSMS-MCP` · **Branche active :** `feat/p02-smart-grass` (depuis P0.1 `6373b4d`)
+**Dernière mise à jour :** 2027-01-01
+**Version :** `0.3.0` (jalon **P0.3 Native Terrain Editing**)
+**Dépôt :** `SilverDeyZ/PDSMS-MCP` · **Branche active :** `feat/p03-native-terrain` (depuis P0.2 `72bde35`)
 
 ## 1. Versions & Références épinglées
 
 | Composant | Version / Commit | Statut |
 |---|---|---|
 | Python core (`pdsms_mcp`) | Python 3.12, Pydantic 2.14, Pillow 13.0 | Testé & vert |
-| Protocole MCP | `2025-11-25` (stdio JSON-RPC 2.0, 16 outils stricts, 100 % rétro-compatible P0) | Testé via subprocess stdio |
+| Protocole MCP | `2025-11-25` (stdio JSON-RPC 2.0, 17 outils stricts, 100 % rétro-compatible P0) | Testé via subprocess stdio |
 | Oracle 3D Java (`worker-java` + `Nds4j`) | `turtleisaac/Nds4j` commit `d6d1148966367250158101ab40eb8f90fc427a1e` (GPL-3.0, out-of-process), OpenJDK 21 | Compilé offline JDK 17/21 & enrichi vérif textures/palettes |
 | Fixture ROM locale (hors dépôt, lecture seule) | HeartGold US `IPKE`, CRC32 `C180A0E9`, SHA256 `65f02a56842b75aa92d775d56d657a56fe3fa993550b04dc20704ab82d760105` | Jamais modifiée, jamais committée |
 
@@ -59,3 +59,12 @@
 - Le bundle enregistre le SHA256 du membre map_tileset et les textures/palettes requises. Archive a/0/6/5 : seul member 5 modifié, autres 675 intacts, fichier d'origine et BDHC/BLD/extra préservés. Handoff Cherrygrove bank 2 toujours requis (walk_rate=0). Handoff supprimé lorsque toutes les nouvelles cases d'herbe sont effacées.
 - Support : terrain plat, une seule surface, chunk non partagé, halo intérieur, atlas complet présent, aucun obstacle/NPC/warp dans les contours. Les contours aux frontières de chunk et relief non vérifié refusent proprement. Pas de peinture approximative de terrain.
 - **QA R7** : 44 tests (29 historiques + 15 Smart Drawing) exécutés avec Python 3.12 / Nds4j indépendant via Java existant sur Dragon. Le rendu est un aperçu logiciel, pas une capture DS. La preuve live (rencontre, rustle/follower, réentrée/sauvegarde) est encore PENDING_LOCAL_EMULATOR. Aucun build ni changement pkHG-Re.
+
+
+## 7. P0.3 — Édition native de terrain
+
+- Sélection en lecture seule liée au SHA de la ROM, du chunk, au header/matrix, à la région et à la géométrie. Forêt native tree01 : arbre isolé (empreinte 2x2, front complet 64 texels) ou paire (4x2, deux caps et remplissage arrière natifs). Les troncs/feuillages ne sont jamais retaillés; seule la pelouse horizontale peut être scindée par interpolation UV affine.
+- Opérations transactionnelles remove/move/replace et remplacement d'une paire par un seul arbre + pelouse à partir de deux donneurs distincts. Les permissions sont obligatoirement une copie exacte des empreintes donneuses. Métadonnées, BDHC, BLD et meshes non ciblés conservés. Préflight des surfaces, événements/props, canopée, composants et connexions directionnelles sans et avec badges; les flags dynamiques exigent encore la QA en jeu.
+- Preuves réelles R9 Route29 land2: arbre (620–621,404–405), donor pelouse (631–632,402–403), destination sûre (631–632,403–404), remplacement via arbre (614–615,390–391). Suppression, déplacement, remplacement, preview 2D/3D, validation indépendante Nds4j et undo. La destination précédente est correctement rejetée pour chevauchement de canopée. À Violet City, la paire native land22 local21–24,30–31 est reconnue; une demi-paire est refusée.
+- Une lisière complexe multi-chunk peut nécessiter une recette examinée manuellement: la v0.3 généraliste ne supporte pas encore la transformation des strips fusionnés 6x2, l'injection de pelouse sur une forme non-quad, les nouvelles canopées au-delà du chunk ou Smart Drawing cross-seam. Ne pas confondre une preuve de rendu privée avec un build ou un test DS.
+- Aucun build, ROM, contenu extrait propriétaire ni sauvegarde dans le dépôt. Voir docs/NATIVE-TERRAIN.md.

@@ -16,6 +16,7 @@ from pdsms_mcp.assets.catalog import AssetCatalog
 from pdsms_mcp.edit.operations import (
     EditOperation,
     MovePropOp,
+    NativeTerrainOp,
     PaintBehaviorOp,
     PlaceGrassOp,
     PlacePropOp,
@@ -24,6 +25,7 @@ from pdsms_mcp.edit.operations import (
     ReplacePropOp,
     expand_region_cells,
 )
+from pdsms_mcp.edit.native_terrain import stage_native_terrain
 from pdsms_mcp.hgss.buildings import BuildingRecord
 from pdsms_mcp.hgss.land import LandChunk
 from pdsms_mcp.hgss.nsbmd import (
@@ -255,7 +257,13 @@ class EditEngine:
             )
             ev = self.world.get_events(hdr.events_bank)
 
-            if isinstance(op, PlaceGrassOp):
+            if isinstance(op, NativeTerrainOp):
+                lid,raw,shapes,report=stage_native_terrain(self.world,op,staged_chunks)
+                staged_chunks[lid]=raw
+                record_shapes(lid,shapes)
+                diagnostics.append({"op_index":idx,"op":op.op,"status":"staged","land_id":lid,"mesh_edit":report})
+
+            elif isinstance(op, PlaceGrassOp):
                 cells = expand_region_cells(op.region)
                 # Verify encounter bank BEFORE any write (§8.1)
                 enc = self.world.get_encounter_bank(hdr.wild_encounter_bank)
@@ -958,6 +966,7 @@ class EditEngine:
 
         tile_diffs: list[dict[str, Any]] = []
         prop_diffs: list[dict[str, Any]] = []
+        mesh_diffs: list[dict[str, Any]] = []
         diff_coords: set[tuple[int, int]] = set()
         maps = [MapRef(**m) for m in state.get("affected_maps", [])]
 
@@ -987,6 +996,21 @@ class EditEngine:
                                     "after_behavior": decode_permission_word(aw).behavior_name,
                                 }
                             )
+                if b_chunk.nsbmd_raw!=a_chunk.nsbmd_raw:
+                    b_doc=NsbmdDocument.from_bytes(b_chunk.nsbmd_raw)
+                    a_doc=NsbmdDocument.from_bytes(a_chunk.nsbmd_raw)
+                    shape_changes=[]
+                    for i in range(max(b_doc.n_shapes,a_doc.n_shapes)):
+                        bs=b_doc.shapes[i] if i<b_doc.n_shapes else None
+                        ass=a_doc.shapes[i] if i<a_doc.n_shapes else None
+                        before=b_chunk.nsbmd_raw[bs.dl_offset_abs:bs.dl_offset_abs+bs.dl_size] if bs else None
+                        after=a_chunk.nsbmd_raw[ass.dl_offset_abs:ass.dl_offset_abs+ass.dl_size] if ass else None
+                        if before!=after:
+                            shape_changes.append({"shape_index":i,"material":ass.material_name if ass else bs.material_name,
+                                "before_sha256":hashlib.sha256(before).hexdigest() if before is not None else None,
+                                "after_sha256":hashlib.sha256(after).hexdigest() if after is not None else None})
+                    mesh_diffs.append({"land_id":lid,"before_vertices":b_doc.num_vertices,
+                                      "after_vertices":a_doc.num_vertices,"changed_shapes":shape_changes})
                 b_blds = b_chunk.parse_buildings()
                 a_blds = a_chunk.parse_buildings()
                 if [r.sha256() for r in b_blds] != [r.sha256() for r in a_blds]:
@@ -1042,6 +1066,7 @@ class EditEngine:
             "tile_diff_count": len(tile_diffs),
             "tile_diffs": tile_diffs[:256],
             "prop_diffs": prop_diffs,
+            "mesh_diffs": mesh_diffs,
             "modified_chunks": sorted(staged.keys()),
             "renders": renders,
         }

@@ -128,6 +128,7 @@ class WorldIndex:
                 "native_read": True,
                 "native_prop_edit": True,
                 "native_grass_edit": True,
+                "native_terrain_edit": True,
                 "pdsms_authoring": False,
                 "auto_build": False,
             },
